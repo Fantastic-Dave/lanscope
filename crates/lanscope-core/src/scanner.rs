@@ -1,0 +1,559 @@
+//! The scan engine: discovery sweep, ARP sweep, then per-host details.
+
+use crate::iface;
+use crate::mac::Mac;
+use crate::model::{os_from_ttl, FoundBy, Host, OpenPort, Summary};
+use crate::neighbors;
+use crate::netbios;
+use crate::ports::{self, service_name, tcp_connect, TcpState};
+use crate::probe;
+use chrono::Local;
+use futures::stream::{self, FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence, ICMP};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+/// Everything that controls a scan. `Default` gives sensible LAN settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScanOptions {
+    /// Send ICMP echo requests (needs raw-socket or unprivileged-ping permission).
+    pub icmp: bool,
+    /// Treat any TCP answer (open or refused) on the discovery ports as "alive".
+    pub tcp_discovery: bool,
+    /// After the sweep, mark hosts found in the ARP cache as alive.
+    pub arp_discovery: bool,
+    pub discovery_ports: Vec<u16>,
+    pub ping_timeout_ms: u64,
+    pub ping_attempts: u8,
+    pub connect_timeout_ms: u64,
+    pub resolve_hostnames: bool,
+    pub netbios: bool,
+    /// Ports to check on every live host (empty = no port scan).
+    pub ports: Vec<u16>,
+    pub banners: bool,
+    pub http_titles: bool,
+    /// Hosts probed at the same time during discovery.
+    pub parallel_hosts: usize,
+    /// Upper bound on simultaneous TCP connections (keep below the OS file limit).
+    pub max_sockets: usize,
+    /// Also report addresses that did not answer.
+    pub report_dead: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions {
+            icmp: true,
+            tcp_discovery: true,
+            arp_discovery: true,
+            discovery_ports: ports::DISCOVERY_PORTS.to_vec(),
+            ping_timeout_ms: 1000,
+            ping_attempts: 2,
+            connect_timeout_ms: 800,
+            resolve_hostnames: true,
+            netbios: true,
+            ports: ports::DEFAULT_PORTS.to_vec(),
+            banners: true,
+            http_titles: true,
+            parallel_hosts: 256,
+            max_sockets: if cfg!(target_os = "macos") { 160 } else { 400 },
+            report_dead: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Discovery,
+    Details,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScanEvent {
+    Started {
+        total: usize,
+    },
+    Progress {
+        phase: Phase,
+        done: usize,
+        total: usize,
+    },
+    /// A new or updated host. Consumers should upsert by `ip`.
+    Host(Box<Host>),
+    Warning(String),
+    Finished(Summary),
+}
+
+pub type EventSink = Arc<dyn Fn(ScanEvent) + Send + Sync>;
+
+/// A sink that drops every event, for callers that only want the final result.
+pub fn no_events() -> EventSink {
+    Arc::new(|_| {})
+}
+
+pub struct Scanner {
+    opts: ScanOptions,
+    sockets: Arc<Semaphore>,
+}
+
+struct Ctx {
+    icmp4: Option<Client>,
+    /// Windows: ping IPv4 through IcmpSendEcho (works without admin rights).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    win_icmp: bool,
+    icmp6: Option<Client>,
+    own: HashMap<IpAddr, Option<Mac>>,
+    ident: u16,
+}
+
+impl Scanner {
+    pub fn new(opts: ScanOptions) -> Self {
+        let sockets = Arc::new(Semaphore::new(opts.max_sockets.max(1)));
+        Scanner { opts, sockets }
+    }
+
+    pub fn options(&self) -> &ScanOptions {
+        &self.opts
+    }
+
+    /// Scan `targets`, streaming progress to `sink`. Returns hosts sorted by address.
+    pub async fn scan(
+        &self,
+        targets: Vec<IpAddr>,
+        sink: EventSink,
+        cancel: CancellationToken,
+    ) -> (Vec<Host>, Summary) {
+        let started = Instant::now();
+        let total = targets.len();
+        sink(ScanEvent::Started { total });
+
+        let ctx = Ctx {
+            icmp4: if cfg!(windows) {
+                None
+            } else {
+                self.make_icmp(ICMP::V4, &targets, &sink)
+            },
+            win_icmp: cfg!(windows) && self.opts.icmp,
+            icmp6: self.make_icmp(ICMP::V6, &targets, &sink),
+            own: iface::own_addresses().into_iter().collect(),
+            ident: (std::process::id() as u16).wrapping_mul(31).wrapping_add(7),
+        };
+        let gateways: HashSet<IpAddr> = iface::local_networks()
+            .iter()
+            .filter_map(|n| n.gateway.map(IpAddr::V4))
+            .collect();
+
+        // ── Phase 1: discovery ────────────────────────────────────────────────
+        let done = AtomicUsize::new(0);
+        let mut hosts: Vec<Host> = stream::iter(targets)
+            .map(|ip| self.discover(ip, &ctx))
+            .buffer_unordered(self.opts.parallel_hosts.max(1))
+            .take_until(cancel.cancelled())
+            .map(|mut h| {
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                h.is_gateway = gateways.contains(&h.ip);
+                if h.alive || self.opts.report_dead {
+                    sink(ScanEvent::Host(Box::new(h.clone())));
+                }
+                if n.is_multiple_of(4) || n == total {
+                    sink(ScanEvent::Progress {
+                        phase: Phase::Discovery,
+                        done: n,
+                        total,
+                    });
+                }
+                h
+            })
+            .collect()
+            .await;
+
+        // ── Phase 1b: ARP cache ──────────────────────────────────────────────
+        if !cancel.is_cancelled() && self.opts.arp_discovery {
+            // Give late ARP replies a moment to land in the cache.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let table = neighbors::arp_table();
+            for h in hosts.iter_mut() {
+                let IpAddr::V4(v4) = h.ip else { continue };
+                if let Some(mac) = table.get(&v4) {
+                    let was_alive = h.alive;
+                    h.set_mac(*mac);
+                    if !was_alive {
+                        h.alive = true;
+                        h.found_by = Some(FoundBy::Arp);
+                        h.last_seen = Some(Local::now());
+                    }
+                    sink(ScanEvent::Host(Box::new(h.clone())));
+                }
+            }
+        }
+
+        // ── Phase 2: details for live hosts ──────────────────────────────────
+        let (alive, dead): (Vec<Host>, Vec<Host>) = hosts.into_iter().partition(|h| h.alive);
+        let live_total = alive.len();
+        let done = AtomicUsize::new(0);
+        let detail_parallel = (self.opts.parallel_hosts / 4).clamp(1, 64);
+        let mut detailed: Vec<Host> = stream::iter(alive)
+            .map(|h| self.details(h))
+            .buffer_unordered(detail_parallel)
+            .take_until(cancel.cancelled())
+            .map(|h| {
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                sink(ScanEvent::Host(Box::new(h.clone())));
+                sink(ScanEvent::Progress {
+                    phase: Phase::Details,
+                    done: n,
+                    total: live_total,
+                });
+                h
+            })
+            .collect()
+            .await;
+
+        if self.opts.report_dead {
+            detailed.extend(dead);
+        }
+        detailed.sort_by_key(|h| h.ip);
+
+        let summary = Summary {
+            scanned: total,
+            alive: detailed.iter().filter(|h| h.alive).count(),
+            open_ports: detailed.iter().map(|h| h.open_ports.len()).sum(),
+            elapsed_ms: started.elapsed().as_millis(),
+            cancelled: cancel.is_cancelled(),
+        };
+        sink(ScanEvent::Finished(summary.clone()));
+        (detailed, summary)
+    }
+
+    fn make_icmp(&self, kind: ICMP, targets: &[IpAddr], sink: &EventSink) -> Option<Client> {
+        if !self.opts.icmp {
+            return None;
+        }
+        let needed = targets.iter().any(|ip| match kind {
+            ICMP::V4 => ip.is_ipv4(),
+            ICMP::V6 => ip.is_ipv6(),
+        });
+        if !needed {
+            return None;
+        }
+        match Client::new(&Config::builder().kind(kind).build()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let why = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission denied".to_string()
+                } else {
+                    e.to_string().lines().next().unwrap_or_default().to_string()
+                };
+                sink(ScanEvent::Warning(format!(
+                    "ICMP ping unavailable ({why}); using TCP and ARP discovery instead. \
+                     To enable ping, run as root/administrator, or on Linux run \
+                     `sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\"`."
+                )));
+                None
+            }
+        }
+    }
+
+    async fn discover(&self, ip: IpAddr, ctx: &Ctx) -> Host {
+        let mut h = Host::new(ip);
+        if let Some(mac) = ctx.own.get(&ip) {
+            h.alive = true;
+            h.is_self = true;
+            h.found_by = Some(FoundBy::Local);
+            h.rtt_ms = Some(0.0);
+            if let Some(m) = mac {
+                h.set_mac(*m);
+            }
+            h.hostname = local_hostname();
+            h.last_seen = Some(Local::now());
+            return h;
+        }
+
+        let icmp = self.icmp_probe(ip, ctx);
+        let tcp = self.tcp_probe(ip);
+        tokio::pin!(icmp, tcp);
+        let (mut icmp_done, mut tcp_done) = (false, false);
+        let result = loop {
+            tokio::select! {
+                r = &mut icmp, if !icmp_done => {
+                    icmp_done = true;
+                    if let Some((rtt, ttl)) = r { break Some((FoundBy::Icmp, rtt, ttl)); }
+                }
+                r = &mut tcp, if !tcp_done => {
+                    tcp_done = true;
+                    if let Some(rtt) = r {
+                        // Give ping a brief moment too: its TTL gives us an OS hint.
+                        if !icmp_done {
+                            let grace = Duration::from_millis(self.opts.ping_timeout_ms.min(150));
+                            if let Ok(Some((irtt, ttl))) = tokio::time::timeout(grace, &mut icmp).await {
+                                break Some((FoundBy::Icmp, irtt, ttl));
+                            }
+                        }
+                        break Some((FoundBy::Tcp, rtt, None));
+                    }
+                }
+                else => break None,
+            }
+        };
+        if let Some((how, rtt, ttl)) = result {
+            h.alive = true;
+            h.found_by = Some(how);
+            h.rtt_ms = Some(rtt.as_secs_f64() * 1000.0);
+            h.ttl = ttl;
+            h.os_hint = ttl.map(|t| os_from_ttl(t).to_string());
+            h.last_seen = Some(Local::now());
+        }
+        h
+    }
+
+    async fn icmp_probe(&self, ip: IpAddr, ctx: &Ctx) -> Option<(Duration, Option<u8>)> {
+        #[cfg(windows)]
+        if let (true, IpAddr::V4(v4)) = (ctx.win_icmp, ip) {
+            let wait = Duration::from_millis(self.opts.ping_timeout_ms);
+            for _ in 0..self.opts.ping_attempts.max(1) {
+                let r = tokio::task::spawn_blocking(move || crate::winping::ping(v4, wait))
+                    .await
+                    .ok()
+                    .flatten();
+                if r.is_some() {
+                    return r;
+                }
+            }
+            return None;
+        }
+        let client = match ip {
+            IpAddr::V4(_) => ctx.icmp4.as_ref(),
+            IpAddr::V6(_) => ctx.icmp6.as_ref(),
+        }?;
+        let mut pinger = client.pinger(ip, PingIdentifier(ctx.ident)).await;
+        pinger.timeout(Duration::from_millis(self.opts.ping_timeout_ms));
+        let payload = [0x4Cu8; 32];
+        for seq in 0..self.opts.ping_attempts.max(1) {
+            if let Ok((packet, rtt)) = pinger.ping(PingSequence(seq as u16), &payload).await {
+                let ttl = match packet {
+                    IcmpPacket::V4(p) => p.get_ttl(),
+                    IcmpPacket::V6(p) => Some(p.get_max_hop_limit()),
+                };
+                return Some((rtt, ttl));
+            }
+        }
+        None
+    }
+
+    async fn tcp_probe(&self, ip: IpAddr) -> Option<Duration> {
+        if !self.opts.tcp_discovery || self.opts.discovery_ports.is_empty() {
+            return None;
+        }
+        let wait = Duration::from_millis(self.opts.connect_timeout_ms);
+        let mut attempts: FuturesUnordered<_> = self
+            .opts
+            .discovery_ports
+            .iter()
+            .map(|&port| {
+                let sockets = self.sockets.clone();
+                async move {
+                    let _permit = sockets.acquire_owned().await.ok()?;
+                    let t = Instant::now();
+                    match tcp_connect(ip, port, wait).await {
+                        TcpState::Silent => None,
+                        _ => Some(t.elapsed()),
+                    }
+                }
+            })
+            .collect();
+        while let Some(r) = attempts.next().await {
+            if r.is_some() {
+                return r;
+            }
+        }
+        None
+    }
+
+    async fn details(&self, mut h: Host) -> Host {
+        let ip = h.ip;
+        let o = &self.opts;
+        let wait = Duration::from_millis(o.connect_timeout_ms);
+
+        let dns = async {
+            if !o.resolve_hostnames {
+                return None;
+            }
+            reverse_dns(ip).await
+        };
+        let nb = async {
+            if !o.netbios {
+                return None;
+            }
+            netbios::query(ip, Duration::from_millis(1500)).await
+        };
+        let ports = self.port_scan(ip, &o.ports, wait);
+        let (dns, nb, open) = tokio::join!(dns, nb, ports);
+
+        if h.hostname.is_none() {
+            h.hostname = dns;
+        }
+        if let Some(nb) = nb {
+            h.netbios_name = nb.name;
+            h.workgroup = nb.workgroup;
+            h.netbios_user = nb.user;
+            h.shares_files = nb.file_server;
+            if h.mac.is_none() {
+                if let Some(m) = nb.mac {
+                    h.set_mac(m);
+                }
+            }
+        }
+        h.open_ports = open
+            .into_iter()
+            .map(|port| OpenPort {
+                port,
+                service: service_name(port).to_string(),
+                banner: None,
+            })
+            .collect();
+        if h.has_port(445) || h.has_port(139) {
+            h.shares_files |= h.netbios_name.is_some();
+        }
+
+        if o.banners {
+            let grabs = h
+                .open_ports
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| probe::speaks_first(p.port))
+                .map(|(i, p)| async move { (i, probe::grab_banner(ip, p.port, wait * 2).await) })
+                .collect::<FuturesUnordered<_>>()
+                .collect::<Vec<_>>()
+                .await;
+            for (i, banner) in grabs {
+                h.open_ports[i].banner = banner;
+            }
+        }
+        if o.http_titles {
+            let http_ports: Vec<u16> = h
+                .open_ports
+                .iter()
+                .map(|p| p.port)
+                .filter(|p| probe::is_http_port(*p))
+                .collect();
+            for port in http_ports {
+                if let Some(info) = probe::http_info(ip, port, wait * 2).await {
+                    h.http_server = info.server;
+                    h.http_title = info.title;
+                    if h.http_title.is_some() || h.http_server.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if h.os_hint.is_none() {
+            h.os_hint = guess_os_from_services(&h).map(str::to_string);
+        }
+        h.last_seen = Some(Local::now());
+        h
+    }
+
+    async fn port_scan(&self, ip: IpAddr, ports: &[u16], wait: Duration) -> Vec<u16> {
+        let mut open: Vec<u16> = ports
+            .iter()
+            .map(|&port| {
+                let sockets = self.sockets.clone();
+                async move {
+                    let _permit = sockets.acquire_owned().await.ok()?;
+                    (tcp_connect(ip, port, wait).await == TcpState::Open).then_some(port)
+                }
+            })
+            .collect::<FuturesUnordered<_>>()
+            .filter_map(|p| async move { p })
+            .collect()
+            .await;
+        open.sort_unstable();
+        open
+    }
+}
+
+/// Reverse DNS through the operating system resolver (also covers mDNS/LLMNR/NetBIOS where
+/// the OS supports them). Runs on a blocking thread with a timeout.
+pub async fn reverse_dns(ip: IpAddr) -> Option<String> {
+    let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip).ok());
+    let name = tokio::time::timeout(Duration::from_secs(3), lookup)
+        .await
+        .ok()?
+        .ok()??;
+    let name = name.trim_end_matches('.').to_string();
+    (name.parse::<IpAddr>().is_err() && !name.is_empty()).then_some(name)
+}
+
+fn local_hostname() -> Option<String> {
+    dns_lookup::get_hostname().ok()
+}
+
+fn guess_os_from_services(h: &Host) -> Option<&'static str> {
+    if h.has_port(3389) || (h.has_port(135) && h.has_port(445)) {
+        Some("Windows")
+    } else if h.has_port(62078) {
+        Some("iOS")
+    } else if h.has_port(548) {
+        Some("macOS")
+    } else if h.has_port(9100) || h.has_port(631) {
+        Some("Printer")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn scans_localhost_listener() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let opts = ScanOptions {
+            icmp: false,
+            arp_discovery: false,
+            netbios: false,
+            discovery_ports: vec![port],
+            ports: vec![port],
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let sink: EventSink = Arc::new(move |e| ev.lock().unwrap().push(format!("{e:?}")));
+        let (hosts, summary) = Scanner::new(opts)
+            .scan(
+                vec!["127.0.0.1".parse().unwrap()],
+                sink,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(summary.alive, 1);
+        assert_eq!(hosts[0].found_by, Some(FoundBy::Tcp));
+        assert_eq!(hosts[0].open_ports[0].port, port);
+        let ev = events.lock().unwrap();
+        assert!(ev.first().unwrap().starts_with("Started"));
+        assert!(ev.last().unwrap().starts_with("Finished"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_quickly() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let targets = crate::targets::parse_targets("192.0.2.0/24").unwrap();
+        let t = Instant::now();
+        let (_, summary) = Scanner::new(ScanOptions::default())
+            .scan(targets, no_events(), cancel)
+            .await;
+        assert!(summary.cancelled);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+}

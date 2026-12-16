@@ -1,0 +1,20 @@
+[package]
+name = "lanscope-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop GUI for LanScope, a free and open-source network scanner"
+
+[[bin]]
+name = "lanscope-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", features = ["persistence"] }
+egui_extras = "0.38.1"
+lanscope-core.workspace = true
+open = "5.4.5"
+rfd = "0.18.0"
+serde.workspace = true
+tokio.workspace = true
