@@ -11,10 +11,12 @@ name = "lanscope-gui"
 path = "src/main.rs"
 
 [dependencies]
+chrono = "0.4.46"
 eframe = { version = "0.38.1", features = ["persistence"] }
 egui_extras = "0.38.1"
 lanscope-core.workspace = true
 open = "5.4.5"
 rfd = "0.18.0"
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

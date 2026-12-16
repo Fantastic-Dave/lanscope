@@ -11,13 +11,17 @@ Think SoftPerfect Network Scanner or Advanced IP Scanner, but GPL-licensed and c
 | | |
 |---|---|
 | **Host discovery** | ICMP ping, TCP probes (a refused connection still proves the host is up), and an **ARP cache sweep** that finds firewalled machines that ignore ping. |
-| **Host names** | Reverse DNS through the system resolver, plus **NetBIOS** computer name, workgroup/domain and logged-in user (UDP 137). |
+| **Host names** | Reverse DNS, **NetBIOS** computer name, workgroup/domain and logged-in user, and **Bonjour/mDNS** `.local` names for Macs, iPhones, Linux and IoT devices. |
+| **Device identification** | **UPnP/SSDP** friendly name, maker and model (smart TVs, media servers, routers, consoles) and **SNMP** system name, description, location, contact and uptime (switches, printers, NAS, UPS). |
+| **Shared folders** | Lists SMB shares and printers, with one-click opening — Windows `NetShareEnum` with your credentials, `smbutil` on macOS, `smbclient` on Linux. |
 | **MAC & vendor** | MAC addresses from the ARP/neighbour table, vendor names from the full embedded **IEEE OUI registry**, and detection of randomised (private) MACs. |
 | **Port scanning** | Fast async TCP connect scan of common LAN services, custom lists (`22,80,8000-8100`) or all 65,535 ports. |
-| **Service details** | Banner grabbing (SSH, FTP, SMTP…), web page `<title>` and `Server:` header, OS hint from TTL and open services. |
+| **Service details** | Banner grabbing (SSH, FTP, SMTP…), web page `<title>` and `Server:` header over **HTTP and HTTPS**, TLS certificate name/issuer/expiry, OS hint from TTL and open services. |
+| **Device inventory** | Remembers every device by MAC address: give devices your own **names and comments**, see first/last seen, and get **new devices highlighted** after each scan. |
+| **Monitoring** | Repeat the scan every N minutes and spot newcomers on your network. |
 | **Wake-on-LAN** | Send magic packets from the result list or to any MAC. |
-| **Open in…** | One click to open a host's web page, SSH, shared folders (SMB), Remote Desktop or VNC. |
-| **Export** | CSV, JSON, or a self-contained HTML report. |
+| **Open in…** | One click to open a host's web page, SSH, a shared folder, Remote Desktop or VNC — plus your own **custom tools** (`putty -ssh {ip}`, `ping -t {ip}`…). |
+| **Export** | CSV, JSON, or a self-contained HTML report; JSON results can be opened again later. |
 | **Ranges** | `192.168.1.0/24`, `10.0.0.1-50`, `10.0.0.1-10.0.3.20`, `192.168.1.*`, host names, or a mix. Your local subnet is detected automatically. |
 
 No telemetry, no accounts, no ads. Nothing leaves your network.
@@ -51,9 +55,15 @@ cargo run --release -p lanscope-gui
 * The **Range** box starts out with your local subnet; the **Detected networks** menu lists every interface.
 * **Enter** starts a scan, **Esc** stops it. Hosts appear as they answer, then fill in with names, ports and titles.
 * Click a column header to sort, type in **Filter** to search across every column.
-* **Double-click** a host for full details (banners, user, TTL…). **Right-click** to copy, open, wake or rescan it.
-* **⚙ Options** controls timeouts, parallelism and which probes run. Settings are remembered.
-* **File → Export** saves CSV, JSON or an HTML report.
+* **Double-click** a host for full details (SNMP, UPnP, certificate, shares, banners…) and to give it
+  **your own name and comment**. **Right-click** to copy, open a share, run a tool, wake or rescan it.
+* Devices that were never seen before get a **NEW** badge. **Tools → Known devices** lists every device
+  ever seen, where you can rename, comment or forget them.
+* **Scan → Repeat every N min** keeps an eye on the network.
+* **View → Columns** chooses what the table shows; **Tools → Custom tools** adds your own programs with
+  `{ip}`, `{host}` and `{mac}` placeholders (run directly, never through a shell).
+* **⚙ Options** controls timeouts, parallelism, the SNMP community and which probes run. Settings are remembered.
+* **File → Export** saves CSV, JSON or an HTML report; **File → Open results** reloads a JSON file.
 
 ## Command line
 
@@ -65,9 +75,21 @@ lanscope scan 192.168.1.0/24 --fast        # discovery only: who is online, MAC,
 lanscope scan 192.168.1.10 -p all          # every TCP port on one host
 lanscope scan 192.168.1.0/24 -o report.html   # also .csv / .json
 lanscope scan 192.168.1.0/24 -f json -q | jq '.[] | select(.open_ports | length > 0)'
+lanscope scan 192.168.1.0/24 --new         # only devices never seen before
+lanscope scan 10.0.0.0/24 --snmp-community monitor
 lanscope interfaces                        # local networks and suggested ranges
 lanscope wol 00:11:22:33:44:55             # Wake-on-LAN
+
+lanscope devices                           # everything seen in earlier scans
+lanscope devices name 00:11:22:33:44:55 "Living room TV"
+lanscope devices comment 192.168.1.20 "Dad's laptop"
+lanscope devices forget "Old printer"
 ```
+
+The device list lives in `%APPDATA%\LanScope\devices.json` (Windows),
+`~/Library/Application Support/LanScope/devices.json` (macOS) or
+`~/.local/share/LanScope/devices.json` (Linux); `lanscope devices path` prints it and
+`LANSCOPE_DATA_DIR` overrides it.
 
 Run `lanscope scan --help` for every option (timeouts, parallelism, disabling individual probes,
 showing hosts that don't respond, and more).
@@ -91,8 +113,11 @@ going with TCP and ARP discovery, which on a local network finds almost everythi
    (up to 256 hosts at once, with a cap on open sockets). The first answer wins.
 2. **ARP sweep.** Probing makes the OS resolve every local address with ARP. Afterwards LanScope
    reads the neighbour table: anything with a MAC address is up, even if it dropped every packet.
-3. **Details.** For each live host, in parallel: reverse DNS, NetBIOS query, TCP port scan,
-   then banners and HTTP titles for the open ports.
+3. **Details.** For each live host, in parallel: reverse DNS, NetBIOS, mDNS, SNMP and UPnP
+   (from an SSDP search sent at the start), the TCP port scan, then banners, HTTP/HTTPS titles
+   and SMB shares for the open ports.
+4. **Inventory.** Results are matched against devices seen before (by MAC address) to add your
+   labels and flag newcomers.
 
 Results stream to the UI as events, so the table fills in live.
 
@@ -106,7 +131,9 @@ crates/
     netbios.rs     NBSTAT queries         probe.rs     banners, HTTP title
     mac.rs         MAC type, OUI vendor   iface.rs     local interfaces, default range
     wol.rs         Wake-on-LAN            export.rs    CSV / JSON / HTML
-    winping.rs     Windows ICMP API
+    mdns.rs        Bonjour names          snmp.rs      SNMP v2c/v1 system group
+    upnp.rs        SSDP + device XML      shares.rs    SMB share listing
+    inventory.rs   remembered devices     winping.rs   Windows ICMP API
   lanscope-cli/    `lanscope` command-line tool (clap, comfy-table, indicatif)
   lanscope-gui/    `lanscope-gui` desktop app (egui / eframe)
 ```
@@ -136,13 +163,15 @@ CI runs on Windows, macOS and Linux for every push and pull request.
 
 Ideas that would bring it closer to SoftPerfect's feature set — contributions welcome:
 
-- [ ] SMB share enumeration (list shared folders, not just detect the service)
-- [ ] SNMP (sysName, sysDescr) and mDNS / Bonjour / UPnP device names
-- [ ] HTTPS titles and certificate details (via `rustls`)
+- [x] SMB share enumeration
+- [x] SNMP and mDNS / Bonjour / UPnP device names
+- [x] HTTPS titles and certificate details
+- [x] Remembered devices, custom names, "new device" highlighting, repeat scans
+- [x] Custom "open with" tools and selectable columns
 - [ ] IPv6 neighbour discovery
-- [ ] Saved host lists, scan history and "new device" highlighting
 - [ ] Remote shutdown / WMI queries on Windows
-- [ ] Customisable columns and user-defined "open with" tools
+- [ ] Notifications (desktop / e-mail) when a new device appears
+- [ ] Per-device "watch" alerts when a device goes offline
 
 ## Responsible use
 

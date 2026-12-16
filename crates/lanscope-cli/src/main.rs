@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use indicatif::{ProgressBar, ProgressStyle};
 use lanscope_core::{
-    export, iface, ports, targets, wol, CancellationToken, Host, Mac, Phase, ScanEvent,
+    export, iface, ports, targets, wol, CancellationToken, Host, Inventory, Mac, Phase, ScanEvent,
     ScanOptions, Scanner,
 };
 use std::collections::HashSet;
@@ -49,6 +49,37 @@ enum Command {
         #[arg(short, long, default_value_t = 9)]
         port: u16,
     },
+    /// Remembered devices: list, name, comment or forget them
+    #[command(visible_alias = "dev")]
+    Devices {
+        #[command(subcommand)]
+        action: Option<DevicesCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevicesCmd {
+    /// List every device seen in earlier scans (default)
+    List,
+    /// Give a device your own name (omit NAME to clear it)
+    Name {
+        /// MAC address, IP address or current name
+        device: String,
+        name: Option<String>,
+    },
+    /// Attach a comment to a device (omit TEXT to clear it)
+    Comment {
+        /// MAC address, IP address or current name
+        device: String,
+        text: Option<String>,
+    },
+    /// Forget a device
+    Forget {
+        /// MAC address, IP address or current name
+        device: String,
+    },
+    /// Show where the device list is stored
+    Path,
 }
 
 #[derive(Args)]
@@ -92,9 +123,31 @@ struct ScanArgs {
     /// Skip NetBIOS name queries
     #[arg(long)]
     no_netbios: bool,
-    /// Skip HTTP title and banner probes
+    /// Skip HTTP/HTTPS title and banner probes
     #[arg(long)]
     no_http: bool,
+    /// Skip multicast DNS (Bonjour/Avahi) names
+    #[arg(long)]
+    no_mdns: bool,
+    /// Skip SNMP system information
+    #[arg(long)]
+    no_snmp: bool,
+    /// SNMP read community
+    #[arg(long, default_value = "public", value_name = "COMMUNITY")]
+    snmp_community: String,
+    /// Skip UPnP/SSDP device descriptions
+    #[arg(long)]
+    no_upnp: bool,
+    /// Skip listing SMB shared folders
+    #[arg(long)]
+    no_shares: bool,
+
+    /// Don't read or update the list of remembered devices
+    #[arg(long)]
+    no_history: bool,
+    /// Only show devices that were never seen before
+    #[arg(long)]
+    new: bool,
 
     /// Also list addresses that did not respond
     #[arg(short, long)]
@@ -136,6 +189,7 @@ async fn main() {
         }
         Some(Command::Scan(a)) => scan(a).await,
         Some(Command::Interfaces) => interfaces(),
+        Some(Command::Devices { action }) => devices(action.unwrap_or(DevicesCmd::List)),
         Some(Command::Wol {
             mac,
             broadcast,
@@ -229,6 +283,11 @@ async fn scan(a: ScanArgs) -> Result<()> {
         ports: port_list,
         banners: !a.no_http && !a.fast,
         http_titles: !a.no_http && !a.fast,
+        mdns: !a.no_mdns && !a.fast,
+        snmp: !a.no_snmp && !a.fast,
+        snmp_community: a.snmp_community.clone(),
+        upnp: !a.no_upnp && !a.fast,
+        shares: !a.no_shares && !a.fast,
         parallel_hosts: a.parallel.max(1),
         report_dead: a.all,
         ..Default::default()
@@ -294,9 +353,24 @@ async fn scan(a: ScanArgs) -> Result<()> {
         ScanEvent::Started { .. } | ScanEvent::Finished(_) => {}
     });
 
-    let (hosts, summary) = Scanner::new(opts).scan(ips, sink, cancel).await;
+    let (mut hosts, summary) = Scanner::new(opts).scan(ips, sink, cancel).await;
     if let Some(pb) = &pb {
         pb.finish_and_clear();
+    }
+
+    if !a.no_history {
+        let mut inventory = Inventory::load_default();
+        for h in hosts.iter_mut() {
+            inventory.annotate(h);
+        }
+        inventory.record(&hosts);
+        if let Err(e) = inventory.save() {
+            eprintln!("warning: could not save the device list: {e}");
+        }
+    }
+    let new_count = hosts.iter().filter(|h| h.is_new).count();
+    if a.new {
+        hosts.retain(|h| h.is_new);
     }
 
     match a.format {
@@ -324,26 +398,108 @@ async fn scan(a: ScanArgs) -> Result<()> {
             summary.open_ports,
             summary.elapsed_ms as f64 / 1000.0
         );
+        if new_count > 0 {
+            eprintln!("{new_count} new device(s) not seen in earlier scans");
+        }
     }
+    Ok(())
+}
+
+fn devices(action: DevicesCmd) -> Result<()> {
+    let mut inv = Inventory::load_default();
+    let not_found = |q: &str| anyhow::anyhow!("no remembered device matches '{q}'");
+    match action {
+        DevicesCmd::List => {
+            if inv.is_empty() {
+                println!("No devices remembered yet. Run a scan first.");
+                return Ok(());
+            }
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_header([
+                    "Name",
+                    "Seen as",
+                    "MAC",
+                    "Vendor",
+                    "Last IP",
+                    "First seen",
+                    "Last seen",
+                    "Scans",
+                    "Comment",
+                ]);
+            let mut list: Vec<_> = inv.devices().collect();
+            list.sort_by_key(|d| std::cmp::Reverse(d.last_seen));
+            for d in list {
+                t.add_row([
+                    d.name.clone().unwrap_or_default(),
+                    d.seen_as.clone().unwrap_or_default(),
+                    d.mac.map(|m| m.to_string()).unwrap_or_default(),
+                    truncate(d.vendor.as_deref().unwrap_or(""), 24),
+                    d.last_ip.map(|i| i.to_string()).unwrap_or_default(),
+                    d.first_seen.format("%Y-%m-%d %H:%M").to_string(),
+                    d.last_seen.format("%Y-%m-%d %H:%M").to_string(),
+                    d.times_seen.to_string(),
+                    d.comment.clone().unwrap_or_default(),
+                ]);
+            }
+            println!("{t}");
+            return Ok(());
+        }
+        DevicesCmd::Name { device, name } => {
+            inv.rename(&device, name.clone())
+                .ok_or_else(|| not_found(&device))?;
+            match name {
+                Some(n) => println!("Named {device} \"{n}\""),
+                None => println!("Cleared the name of {device}"),
+            }
+        }
+        DevicesCmd::Comment { device, text } => {
+            let key = inv
+                .find(&device)
+                .ok_or_else(|| not_found(&device))?
+                .key
+                .clone();
+            let d = inv.get(&key).cloned().expect("just found");
+            let mut h = Host::new(d.last_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()));
+            h.mac = d.mac;
+            inv.set_label(&h, d.name, text);
+            println!("Updated {device}");
+        }
+        DevicesCmd::Forget { device } => {
+            let d = inv.forget(&device).ok_or_else(|| not_found(&device))?;
+            println!("Forgot {}", d.name.or(d.seen_as).unwrap_or(d.key));
+        }
+        DevicesCmd::Path => {
+            match Inventory::default_path() {
+                Some(p) => println!("{}", p.display()),
+                None => println!("No data folder is available on this system."),
+            }
+            return Ok(());
+        }
+    }
+    inv.save().context("saving the device list")?;
     Ok(())
 }
 
 fn print_table(hosts: &[Host]) {
     let color = std::io::stdout().is_terminal();
+    let show_device = hosts.iter().any(|h| h.device().is_some());
+    let show_shares = hosts.iter().any(|h| !h.shares.is_empty());
+    let mut header = vec!["IP", "Name", "MAC", "Vendor"];
+    if show_device {
+        header.push("Device");
+    }
+    header.extend(["RTT", "Via", "OS", "Open ports"]);
+    if show_shares {
+        header.push("Shares");
+    }
+    header.push("Web");
+
     let mut t = Table::new();
     t.load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header([
-            "IP",
-            "Name",
-            "MAC",
-            "Vendor",
-            "RTT",
-            "Via",
-            "OS",
-            "Open ports",
-            "Web",
-        ]);
+        .set_header(header);
     for h in hosts {
         let mut name = h.display_name().unwrap_or("").to_string();
         if let Some(wg) = &h.workgroup {
@@ -354,38 +510,52 @@ fn print_table(hosts: &[Host]) {
         } else if h.is_gateway {
             name.push_str(" (gateway)");
         }
+        if h.is_new {
+            name.push_str(" NEW");
+        }
         let ip_cell = Cell::new(h.ip);
-        let ip_cell = match (color, h.alive) {
-            (true, true) => ip_cell.fg(Color::Green),
-            (true, false) => ip_cell.fg(Color::DarkGrey),
+        let ip_cell = match (color, h.alive, h.is_new) {
+            (true, true, true) => ip_cell.fg(Color::Yellow),
+            (true, true, false) => ip_cell.fg(Color::Green),
+            (true, false, _) => ip_cell.fg(Color::DarkGrey),
             _ => ip_cell,
         };
-        let web = match (&h.http_title, &h.http_server) {
-            (Some(t), _) => t.clone(),
-            (None, Some(s)) => s.clone(),
-            _ => String::new(),
-        };
-        t.add_row(vec![
+        let web = h
+            .http_title
+            .clone()
+            .or_else(|| h.http_server.clone())
+            .or_else(|| h.tls.as_ref().and_then(|c| c.subject.clone()))
+            .unwrap_or_default();
+        let rtt = h
+            .rtt_ms
+            .map(|r| {
+                if r < 1.0 {
+                    "<1 ms".into()
+                } else {
+                    format!("{r:.0} ms")
+                }
+            })
+            .unwrap_or_default();
+        let mut row = vec![
             ip_cell,
             Cell::new(name.trim()),
             Cell::new(h.mac.map(|m| m.to_string()).unwrap_or_default()),
             Cell::new(truncate(h.vendor.as_deref().unwrap_or(""), 28)),
-            Cell::new(
-                h.rtt_ms
-                    .map(|r| {
-                        if r < 1.0 {
-                            "<1 ms".into()
-                        } else {
-                            format!("{r:.0} ms")
-                        }
-                    })
-                    .unwrap_or_default(),
-            ),
+        ];
+        if show_device {
+            row.push(Cell::new(truncate(&h.device().unwrap_or_default(), 36)));
+        }
+        row.extend([
+            Cell::new(rtt),
             Cell::new(h.found_by.map(|f| f.to_string()).unwrap_or_default()),
             Cell::new(h.os_hint.as_deref().unwrap_or("")),
             Cell::new(h.ports_string()),
-            Cell::new(truncate(&web, 32)),
         ]);
+        if show_shares {
+            row.push(Cell::new(h.shares_string()));
+        }
+        row.push(Cell::new(truncate(&web, 32)));
+        t.add_row(row);
     }
     println!("{t}");
 }

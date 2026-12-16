@@ -10,17 +10,21 @@ description = "Core scanning engine for LanScope, a free and open-source network
 anyhow.workspace = true
 chrono = { version = "0.4.46", features = ["serde", "clock"] }
 csv = "1.4.0"
+dirs = "7.0.0"
 dns-lookup = "4.0.2"
 futures.workspace = true
 ipnet = { version = "2.12.3", features = ["serde"] }
 netdev = "0.48.1"
 oui-data = "0.2.4"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 surge-ping = "0.9.1"
 thiserror = "2.0.21"
 tokio.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util.workspace = true
+x509-parser = "0.18.1"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_NetManagement", "Win32_Storage_FileSystem"] }

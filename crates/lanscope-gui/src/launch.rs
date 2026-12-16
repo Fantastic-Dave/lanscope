@@ -42,6 +42,31 @@ pub fn shares(ip: IpAddr) -> std::io::Result<()> {
     }
 }
 
+/// Open one shared folder: `\\ip\name` on Windows, `smb://ip/name` elsewhere.
+pub fn share(ip: IpAddr, name: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("\\\\{ip}\\{name}"))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let encoded: String = name
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        open::that_detached(format!("smb://{}/{encoded}", host_part(ip)))
+    }
+}
+
 pub fn remote_desktop(ip: IpAddr) -> std::io::Result<()> {
     #[cfg(windows)]
     {

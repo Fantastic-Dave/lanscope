@@ -3,6 +3,7 @@
 
 mod app;
 mod launch;
+mod tools;
 
 use eframe::egui;
 

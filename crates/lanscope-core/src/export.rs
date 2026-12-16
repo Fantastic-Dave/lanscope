@@ -46,42 +46,68 @@ pub fn write<W: Write>(w: &mut W, format: Format, hosts: &[Host]) -> anyhow::Res
     }
 }
 
-const HEADERS: [&str; 15] = [
+const HEADERS: [&str; 24] = [
     "IP",
     "Status",
     "Found by",
-    "Hostname",
+    "Name",
+    "New",
+    "Comment",
+    "DNS name",
     "NetBIOS name",
     "Workgroup",
     "User",
+    "mDNS name",
     "MAC",
     "Vendor",
+    "Device",
+    "SNMP location",
     "RTT ms",
     "TTL",
     "OS hint",
     "Open ports",
+    "Shares",
     "HTTP title",
     "HTTP server",
+    "TLS certificate",
+    "First seen",
 ];
 
-fn row(h: &Host) -> [String; 15] {
+fn row(h: &Host) -> [String; 24] {
     let o = |s: &Option<String>| s.clone().unwrap_or_default();
     [
         h.ip.to_string(),
         if h.alive { "up" } else { "down" }.into(),
         h.found_by.map(|f| f.to_string()).unwrap_or_default(),
+        h.display_name().unwrap_or_default().to_string(),
+        if h.is_new { "yes" } else { "" }.into(),
+        o(&h.comment),
         o(&h.hostname),
         o(&h.netbios_name),
         o(&h.workgroup),
         o(&h.netbios_user),
+        o(&h.mdns_name),
         h.mac.map(|m| m.to_string()).unwrap_or_default(),
         o(&h.vendor),
+        h.device().unwrap_or_default(),
+        h.snmp
+            .as_ref()
+            .and_then(|s| s.location.clone())
+            .unwrap_or_default(),
         h.rtt_ms.map(|r| format!("{r:.1}")).unwrap_or_default(),
         h.ttl.map(|t| t.to_string()).unwrap_or_default(),
         o(&h.os_hint),
         h.ports_string(),
+        h.shares_string(),
         o(&h.http_title),
         o(&h.http_server),
+        h.tls
+            .as_ref()
+            .and_then(|t| t.subject.clone())
+            .unwrap_or_default(),
+        h.first_seen
+            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default(),
     ]
 }
 
@@ -115,7 +141,7 @@ h1{{font-size:1.4rem;margin:0 0 .25rem}} p.meta{{color:#5b6475;margin:0 0 1.25re
 table{{border-collapse:collapse;width:100%;background:#fff;box-shadow:0 1px 2px #0001}}
 th,td{{padding:.45rem .6rem;border-bottom:1px solid #e6e9ef;text-align:left;vertical-align:top}}
 th{{background:#f1f3f7;font-weight:600;position:sticky;top:0}}
-tr.down td{{color:#9aa3b2}} td.mono{{font-family:ui-monospace,Consolas,monospace;white-space:nowrap}}
+tr.down td{{color:#9aa3b2}} tr.new td{{background:#fff8e1}} td.mono{{font-family:ui-monospace,Consolas,monospace;white-space:nowrap}}
 </style></head><body>
 <h1>LanScope network report</h1>
 <p class="meta">Generated {} · {} of {} addresses up</p>
@@ -130,9 +156,14 @@ tr.down td{{color:#9aa3b2}} td.mono{{font-family:ui-monospace,Consolas,monospace
     writeln!(w, "</tr></thead><tbody>")?;
     for h in hosts {
         let cells = row(h);
-        write!(w, "<tr class=\"{}\">", if h.alive { "up" } else { "down" })?;
+        let class = match (h.alive, h.is_new) {
+            (false, _) => "down",
+            (true, true) => "new",
+            (true, false) => "up",
+        };
+        write!(w, "<tr class=\"{class}\">")?;
         for (i, c) in cells.iter().enumerate() {
-            let class = if matches!(i, 0 | 7) {
+            let class = if matches!(i, 0 | 11) {
                 " class=\"mono\""
             } else {
                 ""

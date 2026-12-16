@@ -7,6 +7,7 @@ use crate::neighbors;
 use crate::netbios;
 use crate::ports::{self, service_name, tcp_connect, TcpState};
 use crate::probe;
+use crate::{mdns, shares, snmp, upnp};
 use chrono::Local;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,17 @@ pub struct ScanOptions {
     /// Ports to check on every live host (empty = no port scan).
     pub ports: Vec<u16>,
     pub banners: bool,
+    /// Web page titles over HTTP and HTTPS (plus the HTTPS certificate).
     pub http_titles: bool,
+    /// Multicast DNS (Bonjour/Avahi) names.
+    pub mdns: bool,
+    /// SNMP system information (name, description, location, uptime).
+    pub snmp: bool,
+    pub snmp_community: String,
+    /// UPnP/SSDP device descriptions (friendly name, maker, model).
+    pub upnp: bool,
+    /// List SMB shared folders on hosts with port 445/139 open.
+    pub shares: bool,
     /// Hosts probed at the same time during discovery.
     pub parallel_hosts: usize,
     /// Upper bound on simultaneous TCP connections (keep below the OS file limit).
@@ -64,6 +75,11 @@ impl Default for ScanOptions {
             ports: ports::DEFAULT_PORTS.to_vec(),
             banners: true,
             http_titles: true,
+            mdns: true,
+            snmp: true,
+            snmp_community: "public".into(),
+            upnp: true,
+            shares: true,
             parallel_hosts: 256,
             max_sockets: if cfg!(target_os = "macos") { 160 } else { 400 },
             report_dead: false,
@@ -98,6 +114,13 @@ pub type EventSink = Arc<dyn Fn(ScanEvent) + Send + Sync>;
 /// A sink that drops every event, for callers that only want the final result.
 pub fn no_events() -> EventSink {
     Arc::new(|_| {})
+}
+
+struct DetailCtx {
+    ssdp: HashMap<IpAddr, Vec<String>>,
+    shares_ok: bool,
+    warned_shares: std::sync::atomic::AtomicBool,
+    sink: EventSink,
 }
 
 pub struct Scanner {
@@ -147,6 +170,11 @@ impl Scanner {
             own: iface::own_addresses().into_iter().collect(),
             ident: (std::process::id() as u16).wrapping_mul(31).wrapping_add(7),
         };
+        // SSDP replies take a couple of seconds; listen while discovery runs.
+        let ssdp = self
+            .opts
+            .upnp
+            .then(|| tokio::spawn(upnp::discover(Duration::from_millis(2500))));
         let gateways: HashSet<IpAddr> = iface::local_networks()
             .iter()
             .filter_map(|n| n.gateway.map(IpAddr::V4))
@@ -201,8 +229,22 @@ impl Scanner {
         let live_total = alive.len();
         let done = AtomicUsize::new(0);
         let detail_parallel = (self.opts.parallel_hosts / 4).clamp(1, 64);
+        let ssdp_found = match ssdp {
+            Some(task) => tokio::select! {
+                r = task => r.unwrap_or_default(),
+                _ = cancel.cancelled() => HashMap::new(),
+            },
+            None => HashMap::new(),
+        };
+        let shares_ok = self.opts.shares && shares::available();
+        let dctx = DetailCtx {
+            ssdp: ssdp_found,
+            shares_ok,
+            warned_shares: std::sync::atomic::AtomicBool::new(false),
+            sink: sink.clone(),
+        };
         let mut detailed: Vec<Host> = stream::iter(alive)
-            .map(|h| self.details(h))
+            .map(|h| self.details(h, &dctx))
             .buffer_unordered(detail_parallel)
             .take_until(cancel.cancelled())
             .map(|h| {
@@ -378,7 +420,7 @@ impl Scanner {
         None
     }
 
-    async fn details(&self, mut h: Host) -> Host {
+    async fn details(&self, mut h: Host, ctx: &DetailCtx) -> Host {
         let ip = h.ip;
         let o = &self.opts;
         let wait = Duration::from_millis(o.connect_timeout_ms);
@@ -395,8 +437,30 @@ impl Scanner {
             }
             netbios::query(ip, Duration::from_millis(1500)).await
         };
+        let mdns_name = async {
+            if !o.mdns {
+                return None;
+            }
+            mdns::lookup(ip, Duration::from_millis(1200)).await
+        };
+        let snmp_info = async {
+            if !o.snmp || o.snmp_community.is_empty() {
+                return None;
+            }
+            snmp::query(ip, &o.snmp_community, Duration::from_millis(1500)).await
+        };
+        let upnp_info = async {
+            match ctx.ssdp.get(&ip) {
+                Some(locs) => upnp::describe(ip, locs, wait * 2).await,
+                None => None,
+            }
+        };
         let ports = self.port_scan(ip, &o.ports, wait);
-        let (dns, nb, open) = tokio::join!(dns, nb, ports);
+        let (dns, nb, open, mdns_name, snmp_info, upnp_info) =
+            tokio::join!(dns, nb, ports, mdns_name, snmp_info, upnp_info);
+        h.mdns_name = mdns_name;
+        h.snmp = snmp_info;
+        h.upnp = upnp_info;
 
         if h.hostname.is_none() {
             h.hostname = dns;
@@ -438,7 +502,42 @@ impl Scanner {
                 h.open_ports[i].banner = banner;
             }
         }
+        let smb = h.has_port(445) || h.has_port(139);
+        if o.shares && smb {
+            if ctx.shares_ok {
+                h.shares = shares::list(ip, Duration::from_secs(6)).await;
+                h.shares_files |= !h.shares.is_empty();
+            } else if !ctx.warned_shares.swap(true, Ordering::Relaxed) {
+                (ctx.sink)(ScanEvent::Warning(
+                    "Shared folders can't be listed: install Samba's `smbclient` \
+                     (e.g. `sudo apt install smbclient`)."
+                        .into(),
+                ));
+            }
+        }
         if o.http_titles {
+            let https_ports: Vec<u16> = h
+                .open_ports
+                .iter()
+                .map(|p| p.port)
+                .filter(|p| probe::is_https_port(*p))
+                .collect();
+            for port in https_ports {
+                if let Some((http, cert)) = probe::https_info(ip, port, wait * 2).await {
+                    if h.tls.is_none() {
+                        h.tls = cert;
+                    }
+                    if let Some(info) = http {
+                        h.http_server = h.http_server.take().or(info.server);
+                        h.http_title = h.http_title.take().or(info.title);
+                    }
+                    if h.http_title.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        if o.http_titles && h.http_title.is_none() {
             let http_ports: Vec<u16> = h
                 .open_ports
                 .iter()
@@ -447,9 +546,9 @@ impl Scanner {
                 .collect();
             for port in http_ports {
                 if let Some(info) = probe::http_info(ip, port, wait * 2).await {
-                    h.http_server = info.server;
+                    h.http_server = h.http_server.take().or(info.server);
                     h.http_title = info.title;
-                    if h.http_title.is_some() || h.http_server.is_some() {
+                    if h.http_title.is_some() {
                         break;
                     }
                 }

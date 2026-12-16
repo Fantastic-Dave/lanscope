@@ -1,6 +1,10 @@
 //! Scan result types.
 
 use crate::mac::Mac;
+use crate::probe::CertInfo;
+use crate::shares::Share;
+use crate::snmp::SnmpInfo;
+use crate::upnp::UpnpInfo;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -50,6 +54,7 @@ impl fmt::Display for OpenPort {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Host {
     pub ip: IpAddr,
     pub alive: bool,
@@ -71,6 +76,28 @@ pub struct Host {
     pub is_self: bool,
     pub is_gateway: bool,
     pub last_seen: Option<DateTime<Local>>,
+
+    /// Multicast DNS (Bonjour/Avahi) name, e.g. `Daves-MacBook.local`.
+    pub mdns_name: Option<String>,
+    pub snmp: Option<SnmpInfo>,
+    pub upnp: Option<UpnpInfo>,
+    /// Visible SMB shared folders and printers.
+    pub shares: Vec<Share>,
+    /// Certificate presented on the first HTTPS port.
+    pub tls: Option<CertInfo>,
+
+    /// Name the user gave this device (from the device inventory).
+    pub alias: Option<String>,
+    pub comment: Option<String>,
+    /// Not seen in any earlier scan.
+    pub is_new: bool,
+    pub first_seen: Option<DateTime<Local>>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Host::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    }
 }
 
 impl Host {
@@ -95,6 +122,15 @@ impl Host {
             is_self: false,
             is_gateway: false,
             last_seen: None,
+            mdns_name: None,
+            snmp: None,
+            upnp: None,
+            shares: Vec::new(),
+            tls: None,
+            alias: None,
+            comment: None,
+            is_new: false,
+            first_seen: None,
         }
     }
 
@@ -105,9 +141,37 @@ impl Host {
         }
     }
 
-    /// Best available name: DNS, then NetBIOS.
+    /// Best available name: the user's own label, then names found by the scan.
     pub fn display_name(&self) -> Option<&str> {
-        self.hostname.as_deref().or(self.netbios_name.as_deref())
+        self.alias.as_deref().or_else(|| self.found_name())
+    }
+
+    /// Best name discovered on the network: DNS, NetBIOS, mDNS, SNMP, UPnP.
+    pub fn found_name(&self) -> Option<&str> {
+        self.hostname
+            .as_deref()
+            .or(self.netbios_name.as_deref())
+            .or(self.mdns_name.as_deref())
+            .or(self.snmp.as_ref().and_then(|s| s.name.as_deref()))
+            .or(self.upnp.as_ref().and_then(|u| u.friendly_name.as_deref()))
+    }
+
+    /// What the device is, from UPnP or SNMP: "Living Room TV (Samsung QE55Q60T)".
+    pub fn device(&self) -> Option<String> {
+        self.upnp.as_ref().and_then(|u| u.summary()).or_else(|| {
+            self.snmp
+                .as_ref()
+                .and_then(|s| s.description.as_ref())
+                .map(|d| d.chars().take(80).collect())
+        })
+    }
+
+    pub fn shares_string(&self) -> String {
+        self.shares
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     pub fn ports_string(&self) -> String {

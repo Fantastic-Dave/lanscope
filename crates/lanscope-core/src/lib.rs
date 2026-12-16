@@ -20,18 +20,24 @@
 
 pub mod export;
 pub mod iface;
+pub mod inventory;
 pub mod mac;
+pub mod mdns;
 pub mod model;
 pub mod neighbors;
 pub mod netbios;
 pub mod ports;
 pub mod probe;
 pub mod scanner;
+pub mod shares;
+pub mod snmp;
 pub mod targets;
+pub mod upnp;
 #[cfg(windows)]
 mod winping;
 pub mod wol;
 
+pub use inventory::Inventory;
 pub use mac::Mac;
 pub use model::{FoundBy, Host, OpenPort, Summary};
 pub use scanner::{no_events, EventSink, Phase, ScanEvent, ScanOptions, Scanner};
