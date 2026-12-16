@@ -3,9 +3,18 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to create and release (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -31,7 +40,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name=lanscope-${GITHUB_REF_NAME}-${{ matrix.target }}
+          name=lanscope-${TAG}-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/release/lanscope${{ matrix.ext }} "$name/"
           cp target/${{ matrix.target }}/release/lanscope-gui${{ matrix.ext }} "$name/"
@@ -43,5 +52,8 @@ jobs:
           fi
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: LanScope ${{ env.TAG }}
           files: lanscope-*.*
           generate_release_notes: true
