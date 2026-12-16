@@ -33,7 +33,7 @@ Each archive contains `lanscope-gui` (the desktop app) and `lanscope` (the CLI).
 You need Rust 1.95 or newer ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/your-name/lanscope
+git clone https://github.com/Fantastic-Dave/lanscope
 cd lanscope
 cargo build --release
 # binaries: target/release/lanscope-gui and target/release/lanscope
