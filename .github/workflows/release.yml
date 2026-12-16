@@ -50,10 +50,25 @@ jobs:
           else
             tar czf "$name.tar.gz" "$name"
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: lanscope-*.*
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           name: LanScope ${{ env.TAG }}
-          files: lanscope-*.*
           generate_release_notes: true
+          files: dist/*
