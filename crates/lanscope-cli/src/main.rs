@@ -65,9 +65,9 @@ struct ScanArgs {
     #[arg(short = 'F', long)]
     fast: bool,
 
-    /// TCP connect timeout in milliseconds
-    #[arg(short, long, default_value_t = 800)]
-    timeout: u64,
+    /// TCP connect timeout in milliseconds [default: 800, or 1500 on Windows]
+    #[arg(short, long)]
+    timeout: Option<u64>,
 
     /// ICMP ping timeout in milliseconds
     #[arg(long, default_value_t = 1000)]
@@ -221,7 +221,9 @@ async fn scan(a: ScanArgs) -> Result<()> {
         tcp_discovery: !a.no_tcp,
         arp_discovery: !a.no_arp,
         ping_timeout_ms: a.ping_timeout,
-        connect_timeout_ms: a.timeout,
+        connect_timeout_ms: a
+            .timeout
+            .unwrap_or(ScanOptions::default().connect_timeout_ms),
         resolve_hostnames: !a.no_dns,
         netbios: !a.no_netbios && !a.fast,
         ports: port_list,

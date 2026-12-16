@@ -56,7 +56,9 @@ impl Default for ScanOptions {
             discovery_ports: ports::DISCOVERY_PORTS.to_vec(),
             ping_timeout_ms: 1000,
             ping_attempts: 2,
-            connect_timeout_ms: 800,
+            // Windows retries a SYN after a RST for about a second before it reports
+            // "connection refused", so it needs a longer wait to see closed ports.
+            connect_timeout_ms: if cfg!(windows) { 1500 } else { 800 },
             resolve_hostnames: true,
             netbios: true,
             ports: ports::DEFAULT_PORTS.to_vec(),

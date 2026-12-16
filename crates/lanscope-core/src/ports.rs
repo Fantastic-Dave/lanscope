@@ -150,6 +150,8 @@ mod tests {
         let wait = Duration::from_millis(500);
         assert_eq!(tcp_connect(lo, port, wait).await, TcpState::Open);
         drop(listener);
-        assert_eq!(tcp_connect(lo, port, wait).await, TcpState::Closed);
+        // Windows takes ~1 s to report a refused connection (it retries the SYN).
+        let refused_wait = Duration::from_secs(5);
+        assert_eq!(tcp_connect(lo, port, refused_wait).await, TcpState::Closed);
     }
 }
