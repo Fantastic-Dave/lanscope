@@ -249,13 +249,18 @@ impl Scanner {
         }
 
         // ── Phase 1c: IPv6 addresses by MAC ──────────────────────────────────
-        if let Some(task) = v6_task {
+        if let Some(task) = v6_task.filter(|_| !cancel.is_cancelled()) {
             tokio::select! {
                 _ = task => {}
                 _ = cancel.cancelled() => {}
             }
+            // Reading the table runs an external command (slow on Windows): keep it off
+            // the async worker threads.
+            let table = tokio::task::spawn_blocking(neighbors::ipv6_table)
+                .await
+                .unwrap_or_default();
             let mut by_mac: HashMap<Mac, Vec<std::net::Ipv6Addr>> = HashMap::new();
-            for (ip, mac) in neighbors::ipv6_table() {
+            for (ip, mac) in table {
                 by_mac.entry(mac).or_default().push(ip);
             }
             for n in &local_nets {
