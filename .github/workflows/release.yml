@@ -18,42 +18,47 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe }
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-          - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
+          - { os: windows-latest, targets: x86_64-pc-windows-msvc, ext: .exe, name: windows }
+          # Both Mac builds share one runner: macOS runners are often in short supply.
+          - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin, ext: "", name: macos }
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-gnu, ext: "", name: linux }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Add every target
+        shell: bash
+        run: for t in ${{ matrix.targets }}; do rustup target add "$t"; done
       - name: Linux GUI build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgtk-3-dev
-      - run: cargo build --release --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         shell: bash
         run: |
-          name=lanscope-${TAG}-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/lanscope${{ matrix.ext }} "$name/"
-          cp target/${{ matrix.target }}/release/lanscope-gui${{ matrix.ext }} "$name/"
-          cp README.md LICENSE "$name/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a "$name.zip" "$name"
-          else
-            tar czf "$name.tar.gz" "$name"
-          fi
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --target "$target"
+            name=lanscope-${TAG}-${target}
+            mkdir "$name"
+            cp target/$target/release/lanscope${{ matrix.ext }} "$name/"
+            cp target/$target/release/lanscope-gui${{ matrix.ext }} "$name/"
+            cp README.md LICENSE CHANGELOG.md "$name/"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              7z a "$name.zip" "$name"
+            else
+              tar czf "$name.tar.gz" "$name"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: lanscope-*.*
+          name: ${{ matrix.name }}
+          path: |
+            lanscope-*.zip
+            lanscope-*.tar.gz
 
   publish:
     name: Publish release
