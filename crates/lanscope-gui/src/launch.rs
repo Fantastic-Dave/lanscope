@@ -84,3 +84,104 @@ pub fn remote_desktop(ip: IpAddr) -> std::io::Result<()> {
 pub fn vnc(ip: IpAddr) -> std::io::Result<()> {
     open::that_detached(format!("vnc://{}", host_part(ip)))
 }
+
+/// Remote actions on Windows computers, using the built-in `shutdown.exe` and `msg.exe`
+/// with the current user's credentials (the same mechanism SoftPerfect uses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote {
+    Shutdown,
+    Restart,
+    Abort,
+    Message,
+}
+
+impl Remote {
+    pub fn label(self) -> &'static str {
+        match self {
+            Remote::Shutdown => "Shut down",
+            Remote::Restart => "Restart",
+            Remote::Abort => "Cancel a pending shutdown",
+            Remote::Message => "Send a message",
+        }
+    }
+
+    /// The program and arguments that would run.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn command(self, ip: IpAddr, text: &str) -> (String, Vec<String>) {
+        let target = format!("\\\\{ip}");
+        let text: String = text.chars().filter(|c| !c.is_control()).take(250).collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match self {
+            Remote::Shutdown => (
+                "shutdown".into(),
+                s(&["/s", "/m", &target, "/t", "60", "/c", &text]),
+            ),
+            Remote::Restart => (
+                "shutdown".into(),
+                s(&["/r", "/m", &target, "/t", "60", "/c", &text]),
+            ),
+            Remote::Abort => ("shutdown".into(), s(&["/a", "/m", &target])),
+            Remote::Message => ("msg".into(), s(&["*", &format!("/server:{ip}"), &text])),
+        }
+    }
+}
+
+/// Blocking: run it and return the tool's error text on failure.
+pub fn remote(ip: IpAddr, what: Remote, text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let (prog, args) = what.command(ip, text);
+        let out = std::process::Command::new(prog)
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if err.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err
+            };
+            Err(if msg.is_empty() {
+                format!("exit code {:?}", out.status.code())
+            } else {
+                msg
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ip, what, text);
+        Err("remote shutdown and messages are only available on Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_commands() {
+        let ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let (p, a) = Remote::Shutdown.command(ip, "Updates\ttonight");
+        assert_eq!(p, "shutdown");
+        assert_eq!(
+            a,
+            vec![
+                "/s",
+                "/m",
+                r"\\192.168.1.20",
+                "/t",
+                "60",
+                "/c",
+                "Updatestonight"
+            ]
+        );
+        let (p, a) = Remote::Message.command(ip, "Hello");
+        assert_eq!((p.as_str(), a[1].as_str()), ("msg", "/server:192.168.1.20"));
+    }
+}

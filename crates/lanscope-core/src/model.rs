@@ -1,14 +1,16 @@
 //! Scan result types.
 
+use crate::classify::DeviceKind;
 use crate::mac::Mac;
 use crate::probe::CertInfo;
 use crate::shares::Share;
 use crate::snmp::SnmpInfo;
 use crate::upnp::UpnpInfo;
+use crate::wsd::WsdInfo;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 /// How a host was found to be alive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,12 @@ pub struct Host {
     pub mdns_name: Option<String>,
     pub snmp: Option<SnmpInfo>,
     pub upnp: Option<UpnpInfo>,
+    /// WS-Discovery answer (ONVIF cameras, Windows PCs, WSD printers).
+    pub wsd: Option<WsdInfo>,
+    /// What kind of device this looks like.
+    pub kind: Option<DeviceKind>,
+    /// IPv6 addresses seen for the same MAC address.
+    pub ipv6: Vec<Ipv6Addr>,
     /// Visible SMB shared folders and printers.
     pub shares: Vec<Share>,
     /// Certificate presented on the first HTTPS port.
@@ -125,6 +133,9 @@ impl Host {
             mdns_name: None,
             snmp: None,
             upnp: None,
+            wsd: None,
+            kind: None,
+            ipv6: Vec::new(),
             shares: Vec::new(),
             tls: None,
             alias: None,
@@ -154,16 +165,21 @@ impl Host {
             .or(self.mdns_name.as_deref())
             .or(self.snmp.as_ref().and_then(|s| s.name.as_deref()))
             .or(self.upnp.as_ref().and_then(|u| u.friendly_name.as_deref()))
+            .or(self.wsd.as_ref().and_then(|w| w.name.as_deref()))
     }
 
     /// What the device is, from UPnP or SNMP: "Living Room TV (Samsung QE55Q60T)".
     pub fn device(&self) -> Option<String> {
-        self.upnp.as_ref().and_then(|u| u.summary()).or_else(|| {
-            self.snmp
-                .as_ref()
-                .and_then(|s| s.description.as_ref())
-                .map(|d| d.chars().take(80).collect())
-        })
+        self.upnp
+            .as_ref()
+            .and_then(|u| u.summary())
+            .or_else(|| self.wsd.as_ref().and_then(|w| w.summary()))
+            .or_else(|| {
+                self.snmp
+                    .as_ref()
+                    .and_then(|s| s.description.as_ref())
+                    .map(|d| d.chars().take(80).collect())
+            })
     }
 
     pub fn shares_string(&self) -> String {

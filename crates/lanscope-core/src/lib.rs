@@ -18,14 +18,18 @@
 //! # }
 //! ```
 
+pub mod classify;
+pub mod diff;
 pub mod export;
 pub mod iface;
 pub mod inventory;
 pub mod mac;
 pub mod mdns;
 pub mod model;
+pub mod monitor;
 pub mod neighbors;
 pub mod netbios;
+pub mod notify;
 pub mod ports;
 pub mod probe;
 pub mod scanner;
@@ -36,7 +40,10 @@ pub mod upnp;
 #[cfg(windows)]
 mod winping;
 pub mod wol;
+pub mod wsd;
 
+pub use classify::DeviceKind;
+pub use diff::{diff, ScanDiff};
 pub use inventory::Inventory;
 pub use mac::Mac;
 pub use model::{FoundBy, Host, OpenPort, Summary};

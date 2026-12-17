@@ -7,7 +7,8 @@
 
 use crate::mac::Mac;
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 /// Snapshot of the IPv4 neighbour table (IP → MAC). Never fails: an empty map is returned
 /// if the table cannot be read.
@@ -95,6 +96,98 @@ pub fn parse_generic(text: &str) -> HashMap<Ipv4Addr, Mac> {
     map
 }
 
+/// Snapshot of the IPv6 neighbour table (address, MAC). Multicast addresses and
+/// incomplete entries are skipped.
+pub fn ipv6_table() -> Vec<(Ipv6Addr, Mac)> {
+    #[cfg(target_os = "linux")]
+    let text = run("ip", &["-6", "neigh", "show"]);
+    #[cfg(windows)]
+    let text = run("netsh", &["interface", "ipv6", "show", "neighbors"]);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let text = run("ndp", &["-an"]);
+    text.map(|t| parse_ipv6(&t)).unwrap_or_default()
+}
+
+fn parse_v6_token(t: &str) -> Option<Ipv6Addr> {
+    let t = t.trim_matches(|c| c == '(' || c == ')');
+    let t = t.split('%').next()?;
+    t.parse().ok()
+}
+
+/// Works for Linux `ip -6 neigh`, macOS/BSD `ndp -an` and Windows
+/// `netsh interface ipv6 show neighbors`.
+pub fn parse_ipv6(text: &str) -> Vec<(Ipv6Addr, Mac)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if ["failed", "incomplete", "unreachable"]
+            .iter()
+            .any(|w| lower.contains(w))
+        {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(ip) = tokens.by_ref().find_map(parse_v6_token) else {
+            continue;
+        };
+        if ip.is_multicast() || ip.is_unspecified() || ip.is_loopback() {
+            continue;
+        }
+        if let Some(mac) = tokens.find_map(|t| t.parse::<Mac>().ok()) {
+            if mac.is_valid_unicast() && !out.contains(&(ip, mac)) {
+                out.push((ip, mac));
+            }
+        }
+    }
+    out
+}
+
+/// Ping the all-nodes multicast address on each interface so IPv6 neighbours answer
+/// and land in the neighbour table. `interfaces` are (name, index) pairs.
+pub async fn wake_ipv6(interfaces: &[(String, u32)], wait: Duration) {
+    let runs = interfaces.iter().map(|(name, index)| {
+        let mut cmd;
+        #[cfg(windows)]
+        {
+            let _ = name;
+            cmd = tokio::process::Command::new("ping");
+            cmd.args(["-n", "2", "-w", "1000", &format!("ff02::1%{index}")]);
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = index;
+            cmd = tokio::process::Command::new("ping");
+            cmd.args([
+                "-6",
+                "-c",
+                "2",
+                "-i",
+                "0.5",
+                "-w",
+                "2",
+                &format!("ff02::1%{name}"),
+            ]);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let _ = index;
+            cmd = tokio::process::Command::new("ping6");
+            cmd.args(["-c", "2", &format!("ff02::1%{name}")]);
+        }
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        async move {
+            if let Ok(child) = cmd.spawn() {
+                let _ = tokio::time::timeout(wait, child.wait_with_output()).await;
+            }
+        }
+    });
+    futures::future::join_all(runs).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +232,36 @@ Interface: 192.168.1.10 --- 0x5
             m[&"192.168.1.9".parse().unwrap()].to_string(),
             "00:0C:29:01:02:03"
         );
+    }
+
+    #[test]
+    fn ipv6_tables() {
+        let linux = "fe80::a62b:b0ff:fe11:2233 dev wlan0 lladdr a4:2b:b0:11:22:33 router STALE
+2a02:8010::20 dev wlan0 lladdr 3c:22:fb:aa:bb:cc REACHABLE
+fe80::9 dev wlan0 FAILED
+ff02::1 dev wlan0 lladdr 33:33:00:00:00:01 NOARP";
+        let v = parse_ipv6(linux);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].0, "2a02:8010::20".parse::<Ipv6Addr>().unwrap());
+
+        let macos =
+            "Neighbor                        Linklayer Address  Netif Expire    St Flgs Prbs
+fe80::1%en0                     a4:2b:b0:11:22:33     en0 23h59m58s S  R
+fe80::18c3:1fff:fe00:1%en0      (incomplete)          en0 expired   N
+2a02:8010::30                   3c:22:fb:aa:bb:cc     en0 permanent R";
+        assert_eq!(parse_ipv6(macos).len(), 2);
+
+        let windows = "
+Interface 12: Wi-Fi
+
+Internet Address                              Physical Address   Type
+--------------------------------------------  -----------------  -----------
+fe80::a62b:b0ff:fe11:2233                     a4-2b-b0-11-22-33  Reachable (Router)
+fe80::5                                       00-00-00-00-00-00  Unreachable
+ff02::2                                       33-33-00-00-00-02  Permanent";
+        let w = parse_ipv6(windows);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].1.to_string(), "A4:2B:B0:11:22:33");
     }
 
     #[test]

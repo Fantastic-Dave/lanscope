@@ -49,6 +49,47 @@ enum Command {
         #[arg(short, long, default_value_t = 9)]
         port: u16,
     },
+    /// Re-scan on a schedule and report devices that join or leave
+    Watch {
+        #[command(flatten)]
+        scan: ScanArgs,
+        /// Time between scans, e.g. 30s, 5m, 1h
+        #[arg(short = 'e', long, default_value = "5m", value_parser = parse_interval)]
+        every: Duration,
+        /// POST changes as JSON to this URL (Slack, Discord, ntfy, Home Assistant…)
+        #[arg(short = 'w', long)]
+        webhook: Option<String>,
+        /// Stop after this many scans (default: run until Ctrl+C)
+        #[arg(short = 'n', long)]
+        count: Option<u32>,
+    },
+    /// Compare two saved JSON results: joined, left and changed devices
+    Diff {
+        /// Earlier results (.json)
+        before: PathBuf,
+        /// Later results (.json)
+        after: PathBuf,
+        /// Print the comparison as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure latency, packet loss and jitter to one host
+    Ping {
+        /// IP address or host name
+        host: String,
+        /// Number of probes (default: until Ctrl+C)
+        #[arg(short = 'c', long)]
+        count: Option<u32>,
+        /// Seconds between probes
+        #[arg(short = 'i', long, default_value_t = 1.0)]
+        interval: f64,
+        /// Timeout per probe in milliseconds
+        #[arg(short = 't', long, default_value_t = 1000)]
+        timeout: u64,
+        /// TCP port to time instead when ICMP isn't available
+        #[arg(short = 'p', long, default_value_t = 80)]
+        port: u16,
+    },
     /// Remembered devices: list, name, comment or forget them
     #[command(visible_alias = "dev")]
     Devices {
@@ -141,6 +182,15 @@ struct ScanArgs {
     /// Skip listing SMB shared folders
     #[arg(long)]
     no_shares: bool,
+    /// Also list hidden administrative shares (C$, ADMIN$…)
+    #[arg(long)]
+    hidden_shares: bool,
+    /// Skip WS-Discovery (ONVIF cameras, Windows PCs, WSD printers)
+    #[arg(long)]
+    no_wsd: bool,
+    /// Skip IPv6 neighbour discovery
+    #[arg(long)]
+    no_ipv6: bool,
 
     /// Don't read or update the list of remembered devices
     #[arg(long)]
@@ -153,7 +203,8 @@ struct ScanArgs {
     #[arg(short, long)]
     all: bool,
 
-    /// Save results to a file; format follows the extension (.csv, .json, .html)
+    /// Save results to a file; format follows the extension
+    /// (.csv, .json, .html, .txt, .xml, .db for SQLite)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -171,6 +222,8 @@ enum OutFormat {
     Table,
     Csv,
     Json,
+    Txt,
+    Xml,
     None,
 }
 
@@ -190,6 +243,24 @@ async fn main() {
         Some(Command::Scan(a)) => scan(a).await,
         Some(Command::Interfaces) => interfaces(),
         Some(Command::Devices { action }) => devices(action.unwrap_or(DevicesCmd::List)),
+        Some(Command::Watch {
+            scan,
+            every,
+            webhook,
+            count,
+        }) => watch(scan, every, webhook, count).await,
+        Some(Command::Diff {
+            before,
+            after,
+            json,
+        }) => diff_files(&before, &after, json),
+        Some(Command::Ping {
+            host,
+            count,
+            interval,
+            timeout,
+            port,
+        }) => ping(&host, count, interval, timeout, port).await,
         Some(Command::Wol {
             mac,
             broadcast,
@@ -248,7 +319,8 @@ fn wake(mac: &str, broadcast: Option<std::net::Ipv4Addr>, port: u16) -> Result<(
     Ok(())
 }
 
-async fn scan(a: ScanArgs) -> Result<()> {
+/// Targets and options from the command line.
+fn plan(a: &ScanArgs) -> Result<(Vec<IpAddr>, ScanOptions)> {
     let spec = if a.targets.is_empty() {
         iface::default_range()
             .context("could not detect a local network; give a range such as 192.168.1.0/24")?
@@ -288,10 +360,18 @@ async fn scan(a: ScanArgs) -> Result<()> {
         snmp_community: a.snmp_community.clone(),
         upnp: !a.no_upnp && !a.fast,
         shares: !a.no_shares && !a.fast,
+        hidden_shares: a.hidden_shares,
+        wsd: !a.no_wsd && !a.fast,
+        ipv6: !a.no_ipv6,
         parallel_hosts: a.parallel.max(1),
         report_dead: a.all,
         ..Default::default()
     };
+    Ok((ips, opts))
+}
+
+async fn scan(a: ScanArgs) -> Result<()> {
+    let (ips, opts) = plan(&a)?;
 
     let interactive = std::io::stderr().is_terminal() && !a.quiet;
     let pb = if interactive {
@@ -377,6 +457,8 @@ async fn scan(a: ScanArgs) -> Result<()> {
         OutFormat::Table => print_table(&hosts),
         OutFormat::Csv => export::write(&mut std::io::stdout(), export::Format::Csv, &hosts)?,
         OutFormat::Json => export::write(&mut std::io::stdout(), export::Format::Json, &hosts)?,
+        OutFormat::Txt => export::write(&mut std::io::stdout(), export::Format::Txt, &hosts)?,
+        OutFormat::Xml => export::write(&mut std::io::stdout(), export::Format::Xml, &hosts)?,
         OutFormat::None => {}
     }
     if let Some(path) = &a.output {
@@ -485,8 +567,12 @@ fn devices(action: DevicesCmd) -> Result<()> {
 fn print_table(hosts: &[Host]) {
     let color = std::io::stdout().is_terminal();
     let show_device = hosts.iter().any(|h| h.device().is_some());
+    let show_kind = hosts.iter().any(|h| h.kind.is_some());
     let show_shares = hosts.iter().any(|h| !h.shares.is_empty());
     let mut header = vec!["IP", "Name", "MAC", "Vendor"];
+    if show_kind {
+        header.push("Type");
+    }
     if show_device {
         header.push("Device");
     }
@@ -542,6 +628,9 @@ fn print_table(hosts: &[Host]) {
             Cell::new(h.mac.map(|m| m.to_string()).unwrap_or_default()),
             Cell::new(truncate(h.vendor.as_deref().unwrap_or(""), 28)),
         ];
+        if show_kind {
+            row.push(Cell::new(h.kind.map(|k| k.label()).unwrap_or("")));
+        }
         if show_device {
             row.push(Cell::new(truncate(&h.device().unwrap_or_default(), 36)));
         }
@@ -558,6 +647,211 @@ fn print_table(hosts: &[Host]) {
         t.add_row(row);
     }
     println!("{t}");
+}
+
+fn parse_interval(s: &str) -> std::result::Result<Duration, String> {
+    let s = s.trim();
+    let (num, unit) = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .map(|i| s.split_at(i))
+        .unwrap_or((s, "m"));
+    let n: f64 = num.parse().map_err(|_| format!("bad interval '{s}'"))?;
+    let secs = match unit.trim() {
+        "s" | "sec" | "secs" => n,
+        "m" | "min" | "mins" | "" => n * 60.0,
+        "h" | "hr" | "hours" => n * 3600.0,
+        u => return Err(format!("unknown unit '{u}' (use s, m or h)")),
+    };
+    if secs < 10.0 {
+        return Err("the interval must be at least 10 seconds".into());
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
+fn stamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+async fn watch(
+    a: ScanArgs,
+    every: Duration,
+    webhook: Option<String>,
+    count: Option<u32>,
+) -> Result<()> {
+    let (ips, opts) = plan(&a)?;
+    let quiet = a.quiet;
+    let cancel = CancellationToken::new();
+    {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        });
+    }
+    eprintln!(
+        "Watching {} every {}s — Ctrl+C to stop{}",
+        targets::summarize(&ips),
+        every.as_secs(),
+        if webhook.is_some() {
+            " (webhook on)"
+        } else {
+            ""
+        }
+    );
+
+    let mut previous: Option<Vec<Host>> = None;
+    let mut round = 0u32;
+    loop {
+        round += 1;
+        let scanner = Scanner::new(opts.clone());
+        let (mut hosts, summary) = scanner
+            .scan(ips.clone(), lanscope_core::no_events(), cancel.clone())
+            .await;
+        if summary.cancelled {
+            break;
+        }
+        let mut inventory = (!a.no_history).then(Inventory::load_default);
+        if let Some(inv) = &inventory {
+            for h in hosts.iter_mut() {
+                inv.annotate(h);
+            }
+        }
+        let alive: Vec<Host> = hosts.iter().filter(|h| h.alive).cloned().collect();
+        let d = match &previous {
+            None => {
+                // First round: only devices never seen in any earlier scan are news.
+                let fresh: Vec<Host> = alive.iter().filter(|h| h.is_new).cloned().collect();
+                println!("{}  {} devices up", stamp(), alive.len());
+                lanscope_core::ScanDiff {
+                    joined: fresh,
+                    ..Default::default()
+                }
+            }
+            Some(prev) => lanscope_core::diff(prev, &alive),
+        };
+        for line in d.lines() {
+            let new = d
+                .joined
+                .iter()
+                .any(|h| h.is_new && line.contains(&format!(" {} ", h.ip)));
+            println!(
+                "{}  {line}{}",
+                stamp(),
+                if new { "  [never seen before]" } else { "" }
+            );
+        }
+        if previous.is_some() && d.is_empty() && !quiet {
+            eprintln!("{}  no changes ({} up)", stamp(), alive.len());
+        }
+        if let (Some(url), false) = (&webhook, d.is_empty()) {
+            let title = format!("{} on {}", d.headline(), targets::summarize(&ips));
+            if let Err(e) = lanscope_core::notify::send(url, &title, &d).await {
+                eprintln!("{}  warning: webhook failed: {e:#}", stamp());
+            }
+        }
+        if let Some(inv) = inventory.as_mut() {
+            inv.record(&hosts);
+            if let Err(e) = inv.save() {
+                eprintln!("warning: could not save the device list: {e}");
+            }
+        }
+        if let Some(path) = &a.output {
+            export::write_file(path, &hosts)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        previous = Some(alive);
+        if count.is_some_and(|c| round >= c) {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = cancel.cancelled() => break,
+        }
+    }
+    Ok(())
+}
+
+fn diff_files(before: &std::path::Path, after: &std::path::Path, json: bool) -> Result<()> {
+    let a = lanscope_core::diff::load_results(before)
+        .with_context(|| format!("reading {}", before.display()))?;
+    let b = lanscope_core::diff::load_results(after)
+        .with_context(|| format!("reading {}", after.display()))?;
+    let d = lanscope_core::diff(&a, &b);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+        return Ok(());
+    }
+    for line in d.lines() {
+        println!("{line}");
+    }
+    eprintln!("{} ({} unchanged)", d.headline(), d.unchanged);
+    Ok(())
+}
+
+async fn ping(
+    host: &str,
+    count: Option<u32>,
+    interval: f64,
+    timeout: u64,
+    port: u16,
+) -> Result<()> {
+    use lanscope_core::monitor::{Pinger, Stats};
+    let ip = *targets::parse_targets(host)?
+        .first()
+        .context("no address to ping")?;
+    let mut pinger = Pinger::new(ip, Some(port), Duration::from_millis(timeout));
+    let mut stats = Stats::default();
+    println!("PING {ip} using {}", pinger.method());
+    let cancel = CancellationToken::new();
+    {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        });
+    }
+    let gap = Duration::from_secs_f64(interval.max(0.2));
+    loop {
+        let started = std::time::Instant::now();
+        let rtt = tokio::select! {
+            r = pinger.ping() => r,
+            _ = cancel.cancelled() => break,
+        };
+        stats.record(rtt);
+        match rtt {
+            Some(d) => println!(
+                "reply from {ip}: seq={} time={:.2} ms",
+                stats.sent,
+                d.as_secs_f64() * 1000.0
+            ),
+            None => println!("timeout: seq={}", stats.sent),
+        }
+        if count.is_some_and(|c| stats.sent >= c) {
+            break;
+        }
+        let wait = gap.saturating_sub(started.elapsed());
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = cancel.cancelled() => break,
+        }
+    }
+    println!("\n--- {ip} statistics ---");
+    println!(
+        "{} sent, {} received, {:.1}% loss",
+        stats.sent,
+        stats.received,
+        stats.loss_pct()
+    );
+    if let (Some(min), Some(avg), Some(max)) = (stats.min_ms, stats.avg_ms(), stats.max_ms) {
+        println!(
+            "rtt min/avg/max = {min:.2}/{avg:.2}/{max:.2} ms, jitter {:.2} ms — {}",
+            stats.jitter_ms,
+            stats.quality()
+        );
+    }
+    Ok(())
 }
 
 fn truncate(s: &str, n: usize) -> String {

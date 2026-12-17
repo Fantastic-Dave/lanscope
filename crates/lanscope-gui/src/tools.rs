@@ -14,7 +14,35 @@ pub struct Tool {
     pub command: String,
 }
 
+fn on_path(cmd: &str) -> bool {
+    let exe = if cfg!(windows) {
+        format!("{cmd}.exe")
+    } else {
+        cmd.to_string()
+    };
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&exe).is_file()))
+}
+
 pub fn defaults() -> Vec<Tool> {
+    let mut tools = base_defaults();
+    if on_path("nmap") {
+        let command = if cfg!(windows) {
+            "cmd /c start \"Nmap {ip}\" cmd /k nmap -sV -T4 {ip}"
+        } else if cfg!(target_os = "macos") {
+            "open -a Terminal.app --args nmap -sV -T4 {ip}"
+        } else {
+            "x-terminal-emulator -e nmap -sV -T4 {ip}"
+        };
+        tools.push(Tool {
+            name: "Nmap service scan".into(),
+            command: command.into(),
+        });
+    }
+    tools
+}
+
+fn base_defaults() -> Vec<Tool> {
     let t = |name: &str, command: &str| Tool {
         name: name.into(),
         command: command.into(),

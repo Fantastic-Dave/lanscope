@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+### New
+- **Join/leave alerts**: after each scan of the same range, LanScope reports devices that joined or left — as a **desktop notification** and/or a **webhook** POST (works with Slack, Discord, Mattermost, ntfy, Home Assistant, n8n…). Options has a **Test** button.
+- **`lanscope watch`**: re-scan on a schedule (`--every 5m`), print joins/leaves/changes with timestamps, optional `--webhook`, `--count`, and `-o` to keep the latest results.
+- **Compare scans**: `lanscope diff old.json new.json` and **File → Compare with saved results** list joined, left and changed devices (new address, name, opened/closed ports, shares, web title).
+- **Latency monitor**: right-click → **Monitor latency…** charts round-trip time, packet loss and jitter live with a quality verdict; `lanscope ping HOST` does the same in a terminal (TCP fallback without ping permission).
+- **WS-Discovery / ONVIF**: finds IP cameras (name and model), Windows PCs and WSD printers.
+- **Device types**: router, switch/AP, printer, camera, NAS, hypervisor, TV/media, console, smart home, phone, Mac, Windows PC or Linux/server, shown with an icon in a new **Type** column and in every export.
+- **IPv6 addresses** per device from IPv6 neighbour discovery (new **IPv6** column, hidden by default).
+- **Exports**: plain text, XML and a **SQLite** database (`hosts`, `ports`, `shares` tables) in addition to CSV, JSON and HTML.
+- **Windows remote actions**: send a message, shut down, restart, or cancel a pending shutdown, with a confirmation dialog.
+- Option to include **hidden shares** (C$, ADMIN$…); **Nmap** is added to the default custom tools when it is installed.
+
+### Changed
+- The Options window scrolls, and release notes are now taken from this changelog.
+
 ## 0.2.0
 
 ### New

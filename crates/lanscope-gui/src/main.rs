@@ -1,8 +1,10 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod alerts;
 mod app;
 mod launch;
+mod monitors;
 mod tools;
 
 use eframe::egui;

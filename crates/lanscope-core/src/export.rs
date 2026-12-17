@@ -1,4 +1,4 @@
-//! Export results as CSV, JSON or a self-contained HTML report.
+//! Export results as CSV, JSON, TXT, XML, a SQLite database or a self-contained HTML report.
 
 use crate::model::Host;
 use std::io::Write;
@@ -9,9 +9,21 @@ pub enum Format {
     Csv,
     Json,
     Html,
+    Txt,
+    Xml,
+    Sqlite,
 }
 
 impl Format {
+    pub const ALL: [Format; 6] = [
+        Format::Csv,
+        Format::Json,
+        Format::Html,
+        Format::Txt,
+        Format::Xml,
+        Format::Sqlite,
+    ];
+
     /// Pick a format from a file extension (defaults to CSV).
     pub fn from_path(path: &Path) -> Format {
         match path
@@ -22,14 +34,43 @@ impl Format {
         {
             Some("json") => Format::Json,
             Some("html") | Some("htm") => Format::Html,
+            Some("txt") => Format::Txt,
+            Some("xml") => Format::Xml,
+            Some("db") | Some("sqlite") | Some("sqlite3") => Format::Sqlite,
             _ => Format::Csv,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Csv => "csv",
+            Format::Json => "json",
+            Format::Html => "html",
+            Format::Txt => "txt",
+            Format::Xml => "xml",
+            Format::Sqlite => "db",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Csv => "CSV",
+            Format::Json => "JSON",
+            Format::Html => "HTML report",
+            Format::Txt => "Plain text",
+            Format::Xml => "XML",
+            Format::Sqlite => "SQLite database",
         }
     }
 }
 
 pub fn write_file(path: &Path, hosts: &[Host]) -> anyhow::Result<()> {
+    let format = Format::from_path(path);
+    if format == Format::Sqlite {
+        return write_sqlite(path, hosts);
+    }
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    write(&mut f, Format::from_path(path), hosts)?;
+    write(&mut f, format, hosts)?;
     f.flush()?;
     Ok(())
 }
@@ -43,10 +84,13 @@ pub fn write<W: Write>(w: &mut W, format: Format, hosts: &[Host]) -> anyhow::Res
             Ok(())
         }
         Format::Html => write_html(w, hosts),
+        Format::Txt => write_txt(w, hosts),
+        Format::Xml => write_xml(w, hosts),
+        Format::Sqlite => anyhow::bail!("SQLite output needs a file name ending in .db"),
     }
 }
 
-const HEADERS: [&str; 24] = [
+const HEADERS: [&str; 26] = [
     "IP",
     "Status",
     "Found by",
@@ -60,8 +104,10 @@ const HEADERS: [&str; 24] = [
     "mDNS name",
     "MAC",
     "Vendor",
+    "Type",
     "Device",
     "SNMP location",
+    "IPv6",
     "RTT ms",
     "TTL",
     "OS hint",
@@ -73,7 +119,7 @@ const HEADERS: [&str; 24] = [
     "First seen",
 ];
 
-fn row(h: &Host) -> [String; 24] {
+fn row(h: &Host) -> [String; 26] {
     let o = |s: &Option<String>| s.clone().unwrap_or_default();
     [
         h.ip.to_string(),
@@ -89,11 +135,17 @@ fn row(h: &Host) -> [String; 24] {
         o(&h.mdns_name),
         h.mac.map(|m| m.to_string()).unwrap_or_default(),
         o(&h.vendor),
+        h.kind.map(|k| k.label().to_string()).unwrap_or_default(),
         h.device().unwrap_or_default(),
         h.snmp
             .as_ref()
             .and_then(|s| s.location.clone())
             .unwrap_or_default(),
+        h.ipv6
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
         h.rtt_ms.map(|r| format!("{r:.1}")).unwrap_or_default(),
         h.ttl.map(|t| t.to_string()).unwrap_or_default(),
         o(&h.os_hint),
@@ -176,6 +228,200 @@ tr.down td{{color:#9aa3b2}} tr.new td{{background:#fff8e1}} td.mono{{font-family
     Ok(())
 }
 
+/// Fixed-width text table of the most useful columns.
+fn write_txt<W: Write>(w: &mut W, hosts: &[Host]) -> anyhow::Result<()> {
+    // IP, Name, MAC, Vendor, Type, Open ports, Shares, Web
+    let pick = [0usize, 3, 11, 12, 13, 20, 21, 22];
+    let rows: Vec<Vec<String>> = hosts
+        .iter()
+        .map(|h| {
+            let r = row(h);
+            pick.iter().map(|&i| r[i].clone()).collect()
+        })
+        .collect();
+    let headers: Vec<String> = pick.iter().map(|&i| HEADERS[i].to_string()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in &rows {
+        for (i, c) in r.iter().enumerate() {
+            widths[i] = widths[i].max(c.chars().count().min(48));
+        }
+    }
+    let line = |cells: &[String]| -> String {
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| {
+                let c: String = c.chars().take(*w).collect();
+                format!("{c:<w$}", w = *w)
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
+    };
+    writeln!(
+        w,
+        "LanScope scan — {} — {} of {} hosts up",
+        chrono::Local::now().format("%Y-%m-%d %H:%M"),
+        hosts.iter().filter(|h| h.alive).count(),
+        hosts.len()
+    )?;
+    writeln!(w)?;
+    writeln!(w, "{}", line(&headers))?;
+    writeln!(
+        w,
+        "{}",
+        widths
+            .iter()
+            .map(|n| "-".repeat(*n))
+            .collect::<Vec<_>>()
+            .join("  ")
+    )?;
+    for r in rows {
+        writeln!(w, "{}", line(&r))?;
+    }
+    Ok(())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn write_xml<W: Write>(w: &mut W, hosts: &[Host]) -> anyhow::Result<()> {
+    writeln!(w, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
+    writeln!(
+        w,
+        r#"<lanscope version="{}" generated="{}">"#,
+        env!("CARGO_PKG_VERSION"),
+        chrono::Local::now().to_rfc3339()
+    )?;
+    for h in hosts {
+        writeln!(
+            w,
+            r#"  <host ip="{}" status="{}"{}>"#,
+            h.ip,
+            if h.alive { "up" } else { "down" },
+            if h.is_new { r#" new="true""# } else { "" }
+        )?;
+        let r = row(h);
+        for (i, name) in HEADERS.iter().enumerate() {
+            // Ports and shares get structured elements below.
+            if matches!(i, 0 | 1 | 4 | 20 | 21) || r[i].is_empty() {
+                continue;
+            }
+            let tag: String = name
+                .split_whitespace()
+                .enumerate()
+                .map(|(j, word)| {
+                    if j == 0 {
+                        word.to_ascii_lowercase()
+                    } else {
+                        let mut c = word.chars();
+                        c.next()
+                            .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                            .unwrap_or_default()
+                    }
+                })
+                .collect();
+            writeln!(w, "    <{tag}>{}</{tag}>", xml_escape(&r[i]))?;
+        }
+        if !h.open_ports.is_empty() {
+            writeln!(w, "    <ports>")?;
+            for p in &h.open_ports {
+                write!(
+                    w,
+                    r#"      <port number="{}" service="{}""#,
+                    p.port,
+                    xml_escape(&p.service)
+                )?;
+                match &p.banner {
+                    Some(b) => writeln!(w, ">{}</port>", xml_escape(b))?,
+                    None => writeln!(w, "/>")?,
+                }
+            }
+            writeln!(w, "    </ports>")?;
+        }
+        if !h.shares.is_empty() {
+            writeln!(w, "    <shares>")?;
+            for s in &h.shares {
+                writeln!(
+                    w,
+                    r#"      <share name="{}" type="{:?}" comment="{}"/>"#,
+                    xml_escape(&s.name),
+                    s.kind,
+                    xml_escape(s.comment.as_deref().unwrap_or(""))
+                )?;
+            }
+            writeln!(w, "    </shares>")?;
+        }
+        writeln!(w, "  </host>")?;
+    }
+    writeln!(w, "</lanscope>")?;
+    Ok(())
+}
+
+/// A SQLite database with `hosts`, `ports` and `shares` tables (replaces the file).
+fn write_sqlite(path: &Path, hosts: &[Host]) -> anyhow::Result<()> {
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let mut db = rusqlite::Connection::open(path)?;
+    let cols: Vec<String> = HEADERS
+        .iter()
+        .map(|h| h.to_lowercase().replace(' ', "_"))
+        .collect();
+    db.execute_batch(&format!(
+        "CREATE TABLE hosts ({}, json TEXT NOT NULL);
+         CREATE TABLE ports (ip TEXT NOT NULL, port INTEGER NOT NULL, service TEXT, banner TEXT);
+         CREATE TABLE shares (ip TEXT NOT NULL, name TEXT NOT NULL, kind TEXT, comment TEXT);
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
+        cols.iter()
+            .map(|c| format!("\"{c}\" TEXT"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))?;
+    let tx = db.transaction()?;
+    {
+        let placeholders = vec!["?"; cols.len() + 1].join(",");
+        let mut ins = tx.prepare(&format!("INSERT INTO hosts VALUES ({placeholders})"))?;
+        let mut port = tx.prepare("INSERT INTO ports VALUES (?,?,?,?)")?;
+        let mut share = tx.prepare("INSERT INTO shares VALUES (?,?,?,?)")?;
+        for h in hosts {
+            let mut values: Vec<String> = row(h).into();
+            values.push(serde_json::to_string(h)?);
+            ins.execute(rusqlite::params_from_iter(values.iter()))?;
+            for p in &h.open_ports {
+                port.execute(rusqlite::params![
+                    h.ip.to_string(),
+                    p.port,
+                    p.service,
+                    p.banner
+                ])?;
+            }
+            for s in &h.shares {
+                share.execute(rusqlite::params![
+                    h.ip.to_string(),
+                    s.name,
+                    format!("{:?}", s.kind).to_lowercase(),
+                    s.comment
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta VALUES ('generated', ?), ('version', ?)",
+            rusqlite::params![chrono::Local::now().to_rfc3339(), env!("CARGO_PKG_VERSION")],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,9 +470,53 @@ mod tests {
     }
 
     #[test]
+    fn txt_and_xml() {
+        let mut out = Vec::new();
+        write(&mut out, Format::Txt, &sample()).unwrap();
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("IP") && t.contains("192.168.1.5") && t.contains("22/ssh"));
+
+        let mut hosts = sample();
+        hosts[0].http_title = Some("A & B <x>".into());
+        let mut out = Vec::new();
+        write(&mut out, Format::Xml, &hosts).unwrap();
+        let x = String::from_utf8(out).unwrap();
+        assert!(x.contains(r#"<host ip="192.168.1.5" status="up">"#));
+        assert!(x.contains("<httpTitle>A &amp; B &lt;x&gt;</httpTitle>"));
+        assert!(x.contains(r#"<port number="22" service="ssh"/>"#));
+        assert!(x.trim_end().ends_with("</lanscope>"));
+    }
+
+    #[test]
+    fn sqlite_roundtrip() {
+        let path = std::env::temp_dir().join(format!("lanscope-{}.db", std::process::id()));
+        write_file(&path, &sample()).unwrap();
+        write_file(&path, &sample()).unwrap(); // overwrites cleanly
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (ip, json): (String, String) = db
+            .query_row("SELECT ip, json FROM hosts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ip, "192.168.1.5");
+        let back: Host = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sample()[0]);
+        let ports: i64 = db
+            .query_row("SELECT COUNT(*) FROM ports WHERE port = 22", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(ports, 1);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn format_from_ext() {
         assert_eq!(Format::from_path(Path::new("a.JSON")), Format::Json);
         assert_eq!(Format::from_path(Path::new("a.htm")), Format::Html);
         assert_eq!(Format::from_path(Path::new("a")), Format::Csv);
+        assert_eq!(Format::from_path(Path::new("scan.sqlite")), Format::Sqlite);
+        assert_eq!(Format::from_path(Path::new("scan.XML")), Format::Xml);
     }
 }

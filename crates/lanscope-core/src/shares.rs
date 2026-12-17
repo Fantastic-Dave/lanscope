@@ -51,12 +51,15 @@ fn which(cmd: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
 }
 
-/// List the visible (non-`$`) shares of `ip`.
-pub async fn list(ip: IpAddr, wait: Duration) -> Vec<Share> {
+/// List the shares of `ip`; hidden (`$`) shares only if `include_hidden`.
+pub async fn list(ip: IpAddr, wait: Duration, include_hidden: bool) -> Vec<Share> {
     let shares = tokio::time::timeout(wait, list_inner(ip, wait))
         .await
         .unwrap_or_default();
-    shares.into_iter().filter(|s| !s.is_hidden()).collect()
+    shares
+        .into_iter()
+        .filter(|s| include_hidden || !s.is_hidden())
+        .collect()
 }
 
 #[cfg(windows)]

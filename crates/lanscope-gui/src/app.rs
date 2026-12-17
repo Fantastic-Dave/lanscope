@@ -1,6 +1,8 @@
 //! The main window.
 
-use crate::launch;
+use crate::alerts;
+use crate::launch::{self, Remote};
+use crate::monitors::Monitor;
 use crate::tools::{self, Tool};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, RichText, Sense};
@@ -9,7 +11,7 @@ use lanscope_core::iface::{self, LocalNetwork};
 use lanscope_core::shares::ShareKind;
 use lanscope_core::{
     export, inventory, ports, snmp, targets, wol, CancellationToken, Host, Inventory, Mac, Phase,
-    ScanEvent, ScanOptions, Scanner, Summary,
+    ScanDiff, ScanEvent, ScanOptions, Scanner, Summary,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -33,7 +35,9 @@ enum ThemeChoice {
 enum Col {
     Ip,
     Name,
+    Kind,
     Mac,
+    Ipv6,
     Vendor,
     Device,
     Workgroup,
@@ -48,10 +52,12 @@ enum Col {
 }
 
 impl Col {
-    const ALL: [Col; 14] = [
+    const ALL: [Col; 16] = [
         Col::Ip,
         Col::Name,
+        Col::Kind,
         Col::Mac,
+        Col::Ipv6,
         Col::Vendor,
         Col::Device,
         Col::Workgroup,
@@ -69,7 +75,9 @@ impl Col {
         match self {
             Col::Ip => "IP address",
             Col::Name => "Name",
+            Col::Kind => "Type",
             Col::Mac => "MAC address",
+            Col::Ipv6 => "IPv6",
             Col::Vendor => "Vendor",
             Col::Device => "Device",
             Col::Workgroup => "Workgroup",
@@ -88,7 +96,9 @@ impl Col {
         match self {
             Col::Ip => 130.0,
             Col::Name => 170.0,
+            Col::Kind => 130.0,
             Col::Mac => 135.0,
+            Col::Ipv6 => 210.0,
             Col::Vendor => 130.0,
             Col::Device => 160.0,
             Col::Workgroup => 90.0,
@@ -105,7 +115,13 @@ impl Col {
 }
 
 fn default_hidden() -> Vec<Col> {
-    vec![Col::Workgroup, Col::Via, Col::Comment, Col::FirstSeen]
+    vec![
+        Col::Workgroup,
+        Col::Via,
+        Col::Comment,
+        Col::FirstSeen,
+        Col::Ipv6,
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,7 +136,17 @@ struct Settings {
     tools: Vec<Tool>,
     repeat: bool,
     repeat_minutes: u32,
+    /// Desktop notification when devices join or leave between scans.
+    alert_desktop: bool,
+    /// POST join/leave events to this URL (empty = off).
+    webhook: String,
+    /// Bumped when new columns are added hidden-by-default, to migrate saved settings.
+    /// Saved settings without it are from before version 3, hence the 0 default.
+    #[serde(default)]
+    columns_version: u32,
 }
+
+const COLUMNS_VERSION: u32 = 3;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -134,6 +160,9 @@ impl Default for Settings {
             tools: tools::defaults(),
             repeat: false,
             repeat_minutes: 10,
+            alert_desktop: true,
+            webhook: String::new(),
+            columns_version: COLUMNS_VERSION,
         }
     }
 }
@@ -145,6 +174,22 @@ enum Action {
     Rescan(IpAddr),
     Wake(Mac),
     Launch(Result<(), String>),
+    Monitor(IpAddr),
+    RemoteAsk(IpAddr, Remote),
+}
+
+/// A remote action waiting for the user's confirmation.
+struct RemoteAsk {
+    ip: IpAddr,
+    name: String,
+    what: Remote,
+    text: String,
+}
+
+/// Results of comparing with a saved scan.
+struct Comparison {
+    source: String,
+    diff: ScanDiff,
 }
 
 /// Text being edited in the details window.
@@ -188,14 +233,26 @@ pub struct App {
     show_devices: bool,
     device_filter: String,
     wol_input: Option<String>,
+
+    /// Live hosts of the last finished full scan, with the range it covered.
+    previous_scan: Option<(String, Vec<Host>)>,
+    comparison: Option<Comparison>,
+    monitors: Vec<Monitor>,
+    remote_ask: Option<RemoteAsk>,
+    notices_tx: mpsc::Sender<(String, bool)>,
+    notices_rx: mpsc::Receiver<(String, bool)>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings: Settings = cc
+        let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
+        if settings.columns_version < 3 && !settings.hidden_columns.contains(&Col::Ipv6) {
+            settings.hidden_columns.push(Col::Ipv6);
+        }
+        settings.columns_version = COLUMNS_VERSION;
         apply_theme(&cc.egui_ctx, settings.theme);
         cc.egui_ctx.global_style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -209,6 +266,7 @@ impl App {
             .build()
             .expect("failed to start async runtime");
 
+        let (notices_tx, notices_rx) = mpsc::channel();
         App {
             rt,
             settings,
@@ -240,6 +298,12 @@ impl App {
             show_devices: false,
             device_filter: String::new(),
             wol_input: None,
+            previous_scan: None,
+            comparison: None,
+            monitors: Vec::new(),
+            remote_ask: None,
+            notices_tx,
+            notices_rx,
         }
     }
 
@@ -386,6 +450,36 @@ impl App {
                 false,
             ));
         }
+        if self.full_scan && !summary.cancelled {
+            let alive: Vec<Host> = self.hosts.iter().filter(|h| h.alive).cloned().collect();
+            let range = self.settings.range.clone();
+            let diff = match &self.previous_scan {
+                Some((r, prev)) if *r == range => lanscope_core::diff(prev, &alive),
+                // First scan of this range: only devices never seen before are news.
+                _ => ScanDiff {
+                    joined: alive.iter().filter(|h| h.is_new).cloned().collect(),
+                    ..Default::default()
+                },
+            };
+            let notable = ScanDiff {
+                joined: diff.joined.clone(),
+                left: diff.left.clone(),
+                changed: Vec::new(),
+                unchanged: 0,
+            };
+            if !notable.is_empty() {
+                self.message = Some((format!("{} since the last scan", notable.headline()), false));
+                alerts::send(
+                    &self.rt,
+                    &notable,
+                    &range,
+                    self.settings.alert_desktop,
+                    &self.settings.webhook,
+                    self.notices_tx.clone(),
+                );
+            }
+            self.previous_scan = Some((range, alive));
+        }
         if self.full_scan && self.settings.repeat && !summary.cancelled {
             let mins = self.settings.repeat_minutes.max(1) as u64;
             self.next_scan = Some(Instant::now() + Duration::from_secs(mins * 60));
@@ -400,14 +494,10 @@ impl App {
             self.message = Some(("Nothing to export yet — run a scan first.".into(), true));
             return;
         }
-        let (name, ext, label) = match format {
-            export::Format::Csv => ("lanscope.csv", "csv", "CSV"),
-            export::Format::Json => ("lanscope.json", "json", "JSON"),
-            export::Format::Html => ("lanscope.html", "html", "HTML report"),
-        };
+        let ext = format.extension();
         let Some(path) = rfd::FileDialog::new()
-            .add_filter(label, &[ext])
-            .set_file_name(name)
+            .add_filter(format.label(), &[ext])
+            .set_file_name(format!("lanscope.{ext}"))
             .save_file()
         else {
             return;
@@ -454,6 +544,162 @@ impl App {
         }
     }
 
+    fn compare_with_saved(&mut self) {
+        if self.hosts.is_empty() {
+            self.message = Some((
+                "Run a scan first, then compare it with a saved one.".into(),
+                true,
+            ));
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("LanScope JSON results", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match lanscope_core::diff::load_results(&path) {
+            Ok(saved) => {
+                let diff = lanscope_core::diff(&saved, &self.hosts);
+                self.comparison = Some(Comparison {
+                    source: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    diff,
+                });
+            }
+            Err(e) => {
+                self.message = Some((format!("Could not read {}: {e}", path.display()), true))
+            }
+        }
+    }
+
+    fn compare_window(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let mut open = true;
+        let mut action = None;
+        let Some(c) = &self.comparison else {
+            return None;
+        };
+        egui::Window::new("Compare with saved scan")
+            .open(&mut open)
+            .default_width(640.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Current results compared with {}: {} ({} unchanged)",
+                    c.source,
+                    c.diff.headline(),
+                    c.diff.unchanged
+                ));
+                ui.separator();
+                let green = Color32::from_rgb(52, 168, 83);
+                let red = ui.visuals().error_fg_color;
+                let amber = Color32::from_rgb(230, 160, 20);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("compare-grid")
+                        .num_columns(3)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let mut row =
+                                |ui: &mut egui::Ui, tag: &str, color, h: &Host, detail: String| {
+                                    ui.label(RichText::new(tag).strong().color(color));
+                                    if ui.link(lanscope_core::diff::describe(h)).clicked()
+                                        && h.alive
+                                    {
+                                        action = Some(Action::Details(h.ip));
+                                    }
+                                    ui.label(detail);
+                                    ui.end_row();
+                                };
+                            for h in &c.diff.joined {
+                                row(ui, "joined", green, h, String::new());
+                            }
+                            for h in &c.diff.left {
+                                row(ui, "left", red, h, "not found now".into());
+                            }
+                            for ch in &c.diff.changed {
+                                row(ui, "changed", amber, &ch.after, ch.changes.join("; "));
+                            }
+                        });
+                });
+            });
+        if !open {
+            self.comparison = None;
+        }
+        action
+    }
+
+    fn remote_window(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.remote_ask.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new(format!("{} — {}", ask.what.label(), ask.name))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                match ask.what {
+                    Remote::Shutdown | Remote::Restart => {
+                        ui.label(format!(
+                            "{} {} in 60 seconds. Anyone signed in will see a warning and can save their work.",
+                            ask.what.label(),
+                            ask.name
+                        ));
+                        ui.label("Message shown on the computer:");
+                        ui.text_edit_singleline(&mut ask.text);
+                    }
+                    Remote::Abort => {
+                        ui.label(format!("Cancel a pending shutdown or restart of {}.", ask.name));
+                    }
+                    Remote::Message => {
+                        ui.label(format!("Message for everyone signed in to {}:", ask.name));
+                        ui.text_edit_multiline(&mut ask.text);
+                    }
+                }
+                ui.label(
+                    RichText::new("Uses your Windows account; it needs admin rights on the target.")
+                        .weak()
+                        .small(),
+                );
+                ui.horizontal(|ui| {
+                    let label = match ask.what {
+                        Remote::Shutdown => "Shut down",
+                        Remote::Restart => "Restart",
+                        Remote::Abort => "Cancel shutdown",
+                        Remote::Message => "Send",
+                    };
+                    let btn = egui::Button::new(RichText::new(label).strong());
+                    if ui
+                        .add_enabled(ask.what != Remote::Message || !ask.text.trim().is_empty(), btn)
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if go {
+            let (ip, what, text, name) = (ask.ip, ask.what, ask.text.clone(), ask.name.clone());
+            let tx = self.notices_tx.clone();
+            self.rt.spawn_blocking(move || {
+                let msg = match launch::remote(ip, what, &text) {
+                    Ok(()) => (format!("{}: sent to {name}", what.label()), false),
+                    Err(e) => (format!("{} failed for {name}: {e}", what.label()), true),
+                };
+                let _ = tx.send(msg);
+            });
+        }
+        if go || cancel || !open {
+            self.remote_ask = None;
+        }
+    }
+
     fn wake(&mut self, mac: Mac) {
         self.message = Some(match wol::wake(mac, None, 9) {
             Ok(n) => (
@@ -491,17 +737,16 @@ impl App {
                     self.open_results();
                 }
                 ui.separator();
-                if ui.button("Export as CSV…").clicked() {
+                if ui.button("Compare with saved results…").clicked() {
                     ui.close();
-                    self.export(export::Format::Csv);
+                    self.compare_with_saved();
                 }
-                if ui.button("Export as JSON…").clicked() {
-                    ui.close();
-                    self.export(export::Format::Json);
-                }
-                if ui.button("Export as HTML report…").clicked() {
-                    ui.close();
-                    self.export(export::Format::Html);
+                ui.separator();
+                for f in export::Format::ALL {
+                    if ui.button(format!("Export as {}…", f.label())).clicked() {
+                        ui.close();
+                        self.export(f);
+                    }
                 }
                 ui.separator();
                 if ui.button("Clear results").clicked() {
@@ -895,75 +1140,120 @@ impl App {
         let mut open = self.show_options;
         egui::Window::new("Scan options")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
+            .default_height(560.0)
             .show(ctx, |ui| {
-                let o = &mut self.settings.opts;
-                ui.heading("Finding hosts");
-                ui.checkbox(&mut o.icmp, "ICMP ping");
-                ui.checkbox(
-                    &mut o.tcp_discovery,
-                    "TCP probe (works when ping is blocked)",
-                );
-                ui.checkbox(
-                    &mut o.arp_discovery,
-                    "ARP cache (finds firewalled hosts on this subnet)",
-                );
-                egui::Grid::new("timeouts").num_columns(2).show(ui, |ui| {
-                    ui.label("Ping timeout");
-                    ui.add(egui::Slider::new(&mut o.ping_timeout_ms, 100..=5000).suffix(" ms"));
-                    ui.end_row();
-                    ui.label("Ping attempts");
-                    ui.add(egui::Slider::new(&mut o.ping_attempts, 1..=5));
-                    ui.end_row();
-                    ui.label("TCP timeout");
-                    ui.add(egui::Slider::new(&mut o.connect_timeout_ms, 100..=5000).suffix(" ms"));
-                    ui.end_row();
-                    ui.label("Parallel hosts");
-                    ui.add(egui::Slider::new(&mut o.parallel_hosts, 1..=1024));
-                    ui.end_row();
-                    ui.label("Max sockets");
-                    ui.add(egui::Slider::new(&mut o.max_sockets, 16..=2000));
-                    ui.end_row();
-                });
-                ui.separator();
-                ui.heading("Names and services");
-                ui.checkbox(&mut o.resolve_hostnames, "Host names (DNS)");
-                ui.checkbox(&mut o.netbios, "NetBIOS names, workgroup and user");
-                ui.checkbox(&mut o.mdns, "Bonjour / mDNS names");
-                ui.checkbox(&mut o.shares, "Shared folders (SMB)");
-                ui.checkbox(&mut o.http_titles, "Web page titles and HTTPS certificates");
-                ui.checkbox(&mut o.banners, "Service banners (SSH, FTP, SMTP…)");
-                ui.separator();
-                ui.heading("Device identification");
-                ui.checkbox(&mut o.upnp, "UPnP / SSDP (TVs, media servers, routers…)");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut o.snmp, "SNMP, community");
-                    ui.add_enabled(
-                        o.snmp,
-                        egui::TextEdit::singleline(&mut o.snmp_community).desired_width(110.0),
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let o = &mut self.settings.opts;
+                    ui.heading("Finding hosts");
+                    ui.checkbox(&mut o.icmp, "ICMP ping");
+                    ui.checkbox(
+                        &mut o.tcp_discovery,
+                        "TCP probe (works when ping is blocked)",
                     );
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Restore defaults").clicked() {
-                        *o = ScanOptions::default();
-                        self.settings.ports = "default".into();
-                    }
-                    if ui
-                        .button("Fast mode")
-                        .on_hover_text("Discovery only: no ports, names beyond DNS, or web")
-                        .clicked()
-                    {
-                        self.settings.ports.clear();
-                        o.netbios = false;
-                        o.http_titles = false;
-                        o.banners = false;
-                        o.mdns = false;
-                        o.snmp = false;
-                        o.upnp = false;
-                        o.shares = false;
-                    }
+                    ui.checkbox(
+                        &mut o.arp_discovery,
+                        "ARP cache (finds firewalled hosts on this subnet)",
+                    );
+                    egui::Grid::new("timeouts").num_columns(2).show(ui, |ui| {
+                        ui.label("Ping timeout");
+                        ui.add(egui::Slider::new(&mut o.ping_timeout_ms, 100..=5000).suffix(" ms"));
+                        ui.end_row();
+                        ui.label("Ping attempts");
+                        ui.add(egui::Slider::new(&mut o.ping_attempts, 1..=5));
+                        ui.end_row();
+                        ui.label("TCP timeout");
+                        ui.add(
+                            egui::Slider::new(&mut o.connect_timeout_ms, 100..=5000).suffix(" ms"),
+                        );
+                        ui.end_row();
+                        ui.label("Parallel hosts");
+                        ui.add(egui::Slider::new(&mut o.parallel_hosts, 1..=1024));
+                        ui.end_row();
+                        ui.label("Max sockets");
+                        ui.add(egui::Slider::new(&mut o.max_sockets, 16..=2000));
+                        ui.end_row();
+                    });
+                    ui.separator();
+                    ui.heading("Names and services");
+                    ui.checkbox(&mut o.resolve_hostnames, "Host names (DNS)");
+                    ui.checkbox(&mut o.netbios, "NetBIOS names, workgroup and user");
+                    ui.checkbox(&mut o.mdns, "Bonjour / mDNS names");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut o.shares, "Shared folders (SMB)");
+                        ui.add_enabled(
+                            o.shares,
+                            egui::Checkbox::new(&mut o.hidden_shares, "include hidden ($)"),
+                        );
+                    });
+                    ui.checkbox(&mut o.http_titles, "Web page titles and HTTPS certificates");
+                    ui.checkbox(&mut o.banners, "Service banners (SSH, FTP, SMTP…)");
+                    ui.separator();
+                    ui.heading("Device identification");
+                    ui.checkbox(&mut o.upnp, "UPnP / SSDP (TVs, media servers, routers…)");
+                    ui.checkbox(
+                        &mut o.wsd,
+                        "WS-Discovery (ONVIF cameras, Windows PCs, printers)",
+                    );
+                    ui.checkbox(&mut o.ipv6, "IPv6 addresses (neighbour discovery)");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut o.snmp, "SNMP, community");
+                        ui.add_enabled(
+                            o.snmp,
+                            egui::TextEdit::singleline(&mut o.snmp_community).desired_width(110.0),
+                        );
+                    });
+                    ui.separator();
+                    ui.heading("Alerts");
+                    ui.label(
+                        RichText::new("When devices join or leave between scans of the same range")
+                            .weak()
+                            .small(),
+                    );
+                    ui.checkbox(&mut self.settings.alert_desktop, "Desktop notification");
+                    ui.horizontal(|ui| {
+                        ui.label("Webhook");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.webhook)
+                                .hint_text("https://hooks.slack.com/… · Discord · ntfy.sh/…")
+                                .desired_width(300.0),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.settings.webhook.trim().is_empty(),
+                                egui::Button::new("Test"),
+                            )
+                            .clicked()
+                        {
+                            alerts::test_webhook(
+                                &self.rt,
+                                &self.settings.webhook,
+                                self.notices_tx.clone(),
+                            );
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore defaults").clicked() {
+                            *o = ScanOptions::default();
+                            self.settings.ports = "default".into();
+                        }
+                        if ui
+                            .button("Fast mode")
+                            .on_hover_text("Discovery only: no ports, names beyond DNS, or web")
+                            .clicked()
+                        {
+                            self.settings.ports.clear();
+                            o.netbios = false;
+                            o.http_titles = false;
+                            o.banners = false;
+                            o.mdns = false;
+                            o.snmp = false;
+                            o.upnp = false;
+                            o.shares = false;
+                        }
+                    });
                 });
             });
         self.show_options = open;
@@ -1412,6 +1702,40 @@ impl App {
             Action::Wake(mac) => self.wake(mac),
             Action::Launch(Err(e)) => self.message = Some((format!("Could not open: {e}"), true)),
             Action::Launch(Ok(())) => {}
+            Action::Monitor(ip) => {
+                if !self.monitors.iter().any(|m| m.ip == ip) {
+                    let (port, label) = match self.index.get(&ip).map(|&i| &self.hosts[i]) {
+                        Some(h) => (
+                            h.open_ports.first().map(|p| p.port),
+                            h.display_name()
+                                .map(str::to_string)
+                                .unwrap_or(ip.to_string()),
+                        ),
+                        None => (None, ip.to_string()),
+                    };
+                    self.monitors
+                        .push(Monitor::start(&self.rt, ctx, ip, port, label));
+                }
+            }
+            Action::RemoteAsk(ip, what) => {
+                let name = self
+                    .index
+                    .get(&ip)
+                    .and_then(|&i| self.hosts[i].display_name().map(str::to_string))
+                    .unwrap_or(ip.to_string());
+                let text = match what {
+                    Remote::Shutdown | Remote::Restart => {
+                        "This computer will restart or shut down for maintenance.".into()
+                    }
+                    _ => String::new(),
+                };
+                self.remote_ask = Some(RemoteAsk {
+                    ip,
+                    name,
+                    what,
+                    text,
+                });
+            }
         }
     }
 }
@@ -1468,6 +1792,21 @@ impl eframe::App for App {
         self.devices_window(&ctx);
         self.wol_window(&ctx);
         self.about_window(&ctx);
+        if let Some(a) = self.compare_window(&ctx) {
+            actions.push(a);
+        }
+        self.remote_window(&ctx);
+        self.monitors.retain_mut(|m| m.show(&ctx));
+        while let Ok((text, is_err)) = self.notices_rx.try_recv() {
+            // Notification delivery problems shouldn't hide the scan's own message.
+            if is_err && text.starts_with("Desktop notification") {
+                if !self.warnings.contains(&text) {
+                    self.warnings.push(text);
+                }
+            } else {
+                self.message = Some((text, is_err));
+            }
+        }
 
         for a in actions {
             self.apply(&ctx, a);
@@ -1522,9 +1861,31 @@ fn draw_cell(ui: &mut egui::Ui, col: Col, h: &Host, s: &CellStyle) {
             }
             ui.label(label);
         }
+        Col::Kind => {
+            if let Some(k) = h.kind {
+                ui.label(format!("{} {}", k.icon(), k.label()));
+            }
+        }
         Col::Mac => {
             if let Some(m) = h.mac {
                 ui.label(RichText::new(m.to_string()).monospace());
+            }
+        }
+        Col::Ipv6 => {
+            if let Some(first) = h.ipv6.first() {
+                let extra = if h.ipv6.len() > 1 {
+                    format!("  +{}", h.ipv6.len() - 1)
+                } else {
+                    String::new()
+                };
+                ui.label(RichText::new(format!("{first}{extra}")).monospace())
+                    .on_hover_text(
+                        h.ipv6
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
             }
         }
         Col::Vendor => text(ui, h.vendor.as_deref().unwrap_or("")),
@@ -1631,6 +1992,25 @@ fn host_menu(ui: &mut egui::Ui, h: &Host, tools: &[Tool]) -> Option<Action> {
             }
         });
     }
+    if ui.button("Monitor latency…").clicked() {
+        action = Some(Action::Monitor(h.ip));
+        ui.close();
+    }
+    if cfg!(windows) && !h.is_self && h.has_port(445) {
+        ui.menu_button("Remote", |ui| {
+            for what in [
+                Remote::Message,
+                Remote::Shutdown,
+                Remote::Restart,
+                Remote::Abort,
+            ] {
+                if ui.button(format!("{}…", what.label())).clicked() {
+                    action = Some(Action::RemoteAsk(h.ip, what));
+                    ui.close();
+                }
+            }
+        });
+    }
     ui.separator();
     if let Some(a) = host_actions(ui, h, true) {
         action = Some(a);
@@ -1715,6 +2095,12 @@ fn search_text(h: &Host) -> String {
         h.mac.map(|m| m.to_string()).unwrap_or_default(),
         h.vendor.clone().unwrap_or_default(),
         h.device().unwrap_or_default(),
+        h.kind.map(|k| k.label().to_string()).unwrap_or_default(),
+        h.ipv6
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
         h.snmp
             .as_ref()
             .and_then(|s| s.location.clone())
@@ -1748,7 +2134,14 @@ fn compare(a: &Host, b: &Host, col: Col) -> Ordering {
             .is_new
             .cmp(&a.is_new)
             .then_with(|| cmp_opt_str(a.display_name(), b.display_name())),
+        Col::Kind => cmp_opt_str(a.kind.map(|k| k.label()), b.kind.map(|k| k.label())),
         Col::Mac => a.mac.cmp(&b.mac),
+        Col::Ipv6 => b
+            .ipv6
+            .is_empty()
+            .cmp(&a.ipv6.is_empty())
+            .reverse()
+            .then(a.ipv6.cmp(&b.ipv6)),
         Col::Vendor => cmp_opt_str(a.vendor.as_deref(), b.vendor.as_deref()),
         Col::Device => cmp_opt_str(a.device().as_deref(), b.device().as_deref()),
         Col::Workgroup => cmp_opt_str(a.workgroup.as_deref(), b.workgroup.as_deref()),

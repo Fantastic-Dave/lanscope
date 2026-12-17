@@ -7,7 +7,7 @@ use crate::neighbors;
 use crate::netbios;
 use crate::ports::{self, service_name, tcp_connect, TcpState};
 use crate::probe;
-use crate::{mdns, shares, snmp, upnp};
+use crate::{classify, mdns, shares, snmp, upnp, wsd};
 use chrono::Local;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,12 @@ pub struct ScanOptions {
     pub upnp: bool,
     /// List SMB shared folders on hosts with port 445/139 open.
     pub shares: bool,
+    /// Include hidden administrative shares (C$, ADMIN$…).
+    pub hidden_shares: bool,
+    /// WS-Discovery (ONVIF cameras, Windows PCs, WSD printers).
+    pub wsd: bool,
+    /// Find each device's IPv6 addresses through IPv6 neighbour discovery.
+    pub ipv6: bool,
     /// Hosts probed at the same time during discovery.
     pub parallel_hosts: usize,
     /// Upper bound on simultaneous TCP connections (keep below the OS file limit).
@@ -80,6 +86,9 @@ impl Default for ScanOptions {
             snmp_community: "public".into(),
             upnp: true,
             shares: true,
+            hidden_shares: false,
+            wsd: true,
+            ipv6: true,
             parallel_hosts: 256,
             max_sockets: if cfg!(target_os = "macos") { 160 } else { 400 },
             report_dead: false,
@@ -118,6 +127,7 @@ pub fn no_events() -> EventSink {
 
 struct DetailCtx {
     ssdp: HashMap<IpAddr, Vec<String>>,
+    wsd: HashMap<IpAddr, wsd::WsdInfo>,
     shares_ok: bool,
     warned_shares: std::sync::atomic::AtomicBool,
     sink: EventSink,
@@ -175,6 +185,20 @@ impl Scanner {
             .opts
             .upnp
             .then(|| tokio::spawn(upnp::discover(Duration::from_millis(2500))));
+        let wsd_task = self
+            .opts
+            .wsd
+            .then(|| tokio::spawn(wsd::discover(Duration::from_millis(2500))));
+        let local_nets = iface::local_networks();
+        let v6_task = self.opts.ipv6.then(|| {
+            let ifaces: Vec<(String, u32)> = local_nets
+                .iter()
+                .map(|n| (n.interface.clone(), n.index))
+                .collect();
+            tokio::spawn(async move {
+                neighbors::wake_ipv6(&ifaces, Duration::from_secs(3)).await;
+            })
+        });
         let gateways: HashSet<IpAddr> = iface::local_networks()
             .iter()
             .filter_map(|n| n.gateway.map(IpAddr::V4))
@@ -224,6 +248,35 @@ impl Scanner {
             }
         }
 
+        // ── Phase 1c: IPv6 addresses by MAC ──────────────────────────────────
+        if let Some(task) = v6_task {
+            tokio::select! {
+                _ = task => {}
+                _ = cancel.cancelled() => {}
+            }
+            let mut by_mac: HashMap<Mac, Vec<std::net::Ipv6Addr>> = HashMap::new();
+            for (ip, mac) in neighbors::ipv6_table() {
+                by_mac.entry(mac).or_default().push(ip);
+            }
+            for n in &local_nets {
+                if let Some(mac) = n.mac {
+                    by_mac
+                        .entry(mac)
+                        .or_default()
+                        .extend(n.ipv6.iter().copied());
+                }
+            }
+            for h in hosts.iter_mut().filter(|h| h.alive) {
+                if let Some(list) = h.mac.and_then(|m| by_mac.get(&m)) {
+                    let mut v = list.clone();
+                    // Global addresses first, then link-local.
+                    v.sort_by_key(|a| ((a.segments()[0] & 0xffc0) == 0xfe80, *a));
+                    v.dedup();
+                    h.ipv6 = v;
+                }
+            }
+        }
+
         // ── Phase 2: details for live hosts ──────────────────────────────────
         let (alive, dead): (Vec<Host>, Vec<Host>) = hosts.into_iter().partition(|h| h.alive);
         let live_total = alive.len();
@@ -236,9 +289,17 @@ impl Scanner {
             },
             None => HashMap::new(),
         };
+        let wsd_found = match wsd_task {
+            Some(task) => tokio::select! {
+                r = task => r.unwrap_or_default(),
+                _ = cancel.cancelled() => HashMap::new(),
+            },
+            None => HashMap::new(),
+        };
         let shares_ok = self.opts.shares && shares::available();
         let dctx = DetailCtx {
             ssdp: ssdp_found,
+            wsd: wsd_found,
             shares_ok,
             warned_shares: std::sync::atomic::AtomicBool::new(false),
             sink: sink.clone(),
@@ -461,6 +522,7 @@ impl Scanner {
         h.mdns_name = mdns_name;
         h.snmp = snmp_info;
         h.upnp = upnp_info;
+        h.wsd = ctx.wsd.get(&ip).cloned();
 
         if h.hostname.is_none() {
             h.hostname = dns;
@@ -505,7 +567,7 @@ impl Scanner {
         let smb = h.has_port(445) || h.has_port(139);
         if o.shares && smb {
             if ctx.shares_ok {
-                h.shares = shares::list(ip, Duration::from_secs(6)).await;
+                h.shares = shares::list(ip, Duration::from_secs(6), o.hidden_shares).await;
                 h.shares_files |= !h.shares.is_empty();
             } else if !ctx.warned_shares.swap(true, Ordering::Relaxed) {
                 (ctx.sink)(ScanEvent::Warning(
@@ -557,6 +619,7 @@ impl Scanner {
         if h.os_hint.is_none() {
             h.os_hint = guess_os_from_services(&h).map(str::to_string);
         }
+        h.kind = classify::classify(&h);
         h.last_seen = Some(Local::now());
         h
     }

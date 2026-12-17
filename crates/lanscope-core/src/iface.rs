@@ -3,17 +3,20 @@
 use crate::mac::Mac;
 use ipnet::Ipv4Net;
 use serde::Serialize;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalNetwork {
     pub interface: String,
+    pub index: u32,
     pub description: Option<String>,
     pub address: Ipv4Addr,
     pub network: Ipv4Net,
     pub mac: Option<Mac>,
     pub gateway: Option<Ipv4Addr>,
     pub is_default: bool,
+    /// This interface's own IPv6 addresses.
+    pub ipv6: Vec<Ipv6Addr>,
 }
 
 impl LocalNetwork {
@@ -56,6 +59,8 @@ pub fn local_networks() -> Vec<LocalNetwork> {
             }
             nets.push(LocalNetwork {
                 interface: itf.name.clone(),
+                index: itf.index,
+                ipv6: itf.ipv6.iter().map(|n| n.addr()).collect(),
                 description: itf.friendly_name.clone().or(itf.description.clone()),
                 address: net.addr(),
                 network: Ipv4Net::new(net.addr(), net.prefix_len())
@@ -93,6 +98,8 @@ mod tests {
     fn narrows_big_networks() {
         let n = LocalNetwork {
             interface: "eth0".into(),
+            index: 2,
+            ipv6: vec![],
             description: None,
             address: "10.20.30.40".parse().unwrap(),
             network: "10.20.0.0/16".parse().unwrap(),
