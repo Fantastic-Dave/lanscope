@@ -249,6 +249,7 @@ pub struct App {
     dhcp_win: DhcpWindow,
     remote: RemoteQueries,
     routers_text: String,
+    updater: crate::updates::Updater,
 }
 
 impl App {
@@ -318,6 +319,7 @@ impl App {
             dhcp_win: DhcpWindow::default(),
             remote: RemoteQueries::default(),
             routers_text: String::new(),
+            updater: crate::updates::Updater::new(&cc.egui_ctx),
         }
     }
 
@@ -887,6 +889,11 @@ impl App {
                 }
             });
             ui.menu_button("Help", |ui| {
+                if ui.button("Check for updates…").clicked() {
+                    ui.close();
+                    self.updater.open = true;
+                    self.updater.check_now(ui.ctx());
+                }
                 if ui.button("About LanScope").clicked() {
                     ui.close();
                     self.show_about = true;
@@ -1869,6 +1876,10 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        self.updater.pump();
+        if self.updater.has_banner() {
+            egui::Panel::top("update_banner").show(ui, |ui| self.updater.banner(ui));
+        }
         egui::Panel::bottom("status")
             .exact_size(28.0)
             .show(ui, |ui| self.status_bar(ui));
@@ -1888,6 +1899,7 @@ impl eframe::App for App {
         self.devices_window(&ctx);
         self.wol_window(&ctx);
         self.about_window(&ctx);
+        self.updater.window(&ctx);
         if let Some(a) = self.compare_window(&ctx) {
             actions.push(a);
         }

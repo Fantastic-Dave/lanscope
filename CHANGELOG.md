@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+### New
+- **Updates**: **Help → Check for updates…** and `lanscope update` find a new version on GitHub, show what's new, and install it in place after verifying it against the release's SHA-256 checksums. **Restart now** opens the new version.
+- Update checks are **opt-in**: nothing is sent unless you turn on *Check for updates when LanScope starts* (the app asks once on first start; `lanscope update --auto on` in the CLI). With it on, the app shows a banner for a new version; the CLI mentions it after a command, without slowing it down. Any version can be skipped.
+- Built to survive the update source going away: if GitHub is unreachable, rate-limiting or behind a captive portal, startup checks stay quiet and back off (1 hour, doubling up to a week); if the repository is deleted or moved away, startup checks stop after three misses and say so once, and **Update source** (`lanscope update --source owner/repo`) points LanScope at a new home.
+- Update checks trust your system's certificates as well as the built-in ones, and honour `HTTPS_PROXY`, so they work behind company proxies.
+- Releases now include `SHA256SUMS.txt`.
+
+Versions before 0.5.0 have no updater; download 0.5.0 by hand once.
+
 ## 0.4.0
 
 ### New

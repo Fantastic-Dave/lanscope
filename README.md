@@ -28,18 +28,48 @@ Think SoftPerfect Network Scanner or Advanced IP Scanner, but GPL-licensed and c
 | **Beyond your subnet** | Reads the router's ARP table over SNMP so hosts on **other subnets get MAC addresses** and vendors too, and finds hosts that only the router can see. |
 | **Network health** | **IP address conflicts** (two MACs claiming one address) and **rogue DHCP servers** (more than one answering a DHCP discovery). |
 | **Credentials** | Saved SSH, Windows and SNMPv3 credentials; passwords live in **Windows Credential Manager, macOS Keychain or the Linux Secret Service** — never in LanScope's own files. |
+| **Updates** | Optional, **off until you turn it on**: checks GitHub when LanScope starts and installs new versions in place, verified against SHA-256 checksums. Keeps working if GitHub is down or the project moves. |
 | **Wake-on-LAN** | Send magic packets from the result list or to any MAC. |
 | **Open in…** | One click to open a host's web page, SSH, a shared folder, Remote Desktop or VNC — plus your own **custom tools** (`putty -ssh {ip}`, `ping -t {ip}`…). |
 | **Export** | CSV, JSON, TXT, XML, a **SQLite** database, or a self-contained HTML report; JSON results can be opened again later. |
 | **Ranges** | `192.168.1.0/24`, `10.0.0.1-50`, `10.0.0.1-10.0.3.20`, `192.168.1.*`, host names, or a mix. Your local subnet is detected automatically. |
 
-No telemetry, no accounts, no ads. Nothing leaves your network.
+No telemetry, no accounts, no ads. Nothing leaves your network unless you turn on update checks.
 
 ## Install
 
 Pre-built binaries for Windows, macOS and Linux are attached to each
 [release](../../releases) (built by `.github/workflows/release.yml` when you push a `v*` tag).
 Each archive contains `lanscope-gui` (the desktop app) and `lanscope` (the CLI).
+
+### Updating
+
+LanScope can update itself — **Help → Check for updates…** in the app, or `lanscope update` —
+but it never contacts anyone on its own unless you say so. The app asks once, on first start;
+from the command line, `lanscope update --auto on` turns startup checks on.
+
+* A check is a single anonymous request to GitHub's releases API. With checks on, the app looks
+  at startup (at most once an hour) and shows a banner when there's a new version; the CLI
+  checks in the background and mentions it after the command finishes, never slowing it down.
+* Installing downloads the archive for your system, checks it against the release's
+  `SHA256SUMS.txt` (releases without one are never installed), and swaps the programs in place.
+  Restart LanScope to use the new version. Copies installed by a package manager, development
+  builds and folders you can't write to aren't updated — you get a link to the release instead.
+* **If GitHub is down or blocked** (no internet, captive portal, firewall, rate limit), LanScope
+  keeps working, says nothing at startup and waits longer before each retry (1 hour, doubling up
+  to a week). Behind a proxy, `HTTPS_PROXY` is honoured and your system's certificates are trusted.
+* **If the repository disappears**, startup checks stop after it has been missing three times
+  in a row, and you're told once. If the project gets a new home, point LanScope at it:
+  `lanscope update --source new-owner/lanscope` or the *Update source* field in the Updates window.
+
+```sh
+lanscope update                # check, show what's new, ask before installing
+lanscope update --check        # just check
+lanscope update --yes          # install without asking
+lanscope update --auto on      # check at startup (off by default)
+lanscope update --skip         # don't mention the latest version again
+lanscope update --status       # settings and last check
+```
 
 ### Build from source
 
@@ -187,6 +217,7 @@ crates/
     diff.rs        scan comparison        monitor.rs   latency / loss / jitter
     notify.rs      webhook alerts         credentials.rs  saved credentials
     remote.rs      SSH and WMI queries    dhcp.rs      DHCP server discovery
+    update.rs      update checks and self-update
   lanscope-cli/    `lanscope` command-line tool (clap, comfy-table, indicatif)
   lanscope-gui/    `lanscope-gui` desktop app (egui / eframe)
 ```

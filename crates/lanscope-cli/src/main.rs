@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use indicatif::{ProgressBar, ProgressStyle};
 use lanscope_core::{
-    export, iface, ports, targets, wol, CancellationToken, Host, Inventory, Mac, Phase, ScanEvent,
-    ScanOptions, Scanner,
+    export, iface, ports, targets, update, wol, CancellationToken, Host, Inventory, Mac, Phase,
+    ScanEvent, ScanOptions, Scanner,
 };
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -148,6 +148,39 @@ enum Command {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
     },
+    /// Check for a new version of LanScope and install it
+    #[command(
+        long_about = "Check GitHub for a new version of LanScope and install it.\n\n\
+        LanScope never checks on its own unless you turn it on with `--auto on`; then it checks \
+        when it starts (at most once an hour, backing off while GitHub is unreachable) and \
+        mentions a new version after the command finishes."
+    )]
+    Update {
+        /// Only report whether there's a new version
+        #[arg(long)]
+        check: bool,
+        /// Install without asking
+        #[arg(short, long)]
+        yes: bool,
+        /// Check for updates when LanScope starts (off unless you turn it on)
+        #[arg(long, value_name = "on|off")]
+        auto: Option<OnOff>,
+        /// Take updates from another GitHub repository (owner/name), or `default`
+        #[arg(long, value_name = "OWNER/REPO")]
+        source: Option<String>,
+        /// Don't mention the latest version at startup
+        #[arg(long)]
+        skip: bool,
+        /// Show the update settings
+        #[arg(long)]
+        status: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Args, Clone, Default)]
@@ -370,6 +403,11 @@ enum OutFormat {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    update::cleanup_old_binaries();
+    let launch_check = match &cli.command {
+        Some(Command::Update { .. }) => None,
+        _ => start_launch_check(),
+    };
     let result = match cli.command {
         None => {
             // `lanscope` on its own = `lanscope scan` with defaults.
@@ -423,7 +461,16 @@ async fn main() {
             broadcast,
             port,
         }) => wake(&mac, broadcast, port),
+        Some(Command::Update {
+            check,
+            yes,
+            auto,
+            source,
+            skip,
+            status,
+        }) => update_cmd(check, yes, auto, source, skip, status),
     };
+    finish_launch_check(launch_check);
     if let Err(e) = result {
         let broken_pipe = e.chain().any(|c| {
             c.downcast_ref::<std::io::Error>()
@@ -435,6 +482,204 @@ async fn main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
+}
+
+// ── Updates ─────────────────────────────────────────────────────────────────
+
+/// Starts the opt-in startup check in the background, so it never slows a command down.
+fn start_launch_check() -> Option<std::thread::JoinHandle<Option<update::LaunchResult>>> {
+    if !std::io::stderr().is_terminal() {
+        return None; // scripts and pipes don't get update chatter
+    }
+    if !update::Settings::load().launch_check_due(chrono::Utc::now()) {
+        return None;
+    }
+    Some(std::thread::spawn(|| {
+        update::launch_check(Duration::from_secs(8))
+    }))
+}
+
+/// Mentions a new version if the background check has finished; never waits for it.
+fn finish_launch_check(h: Option<std::thread::JoinHandle<Option<update::LaunchResult>>>) {
+    let Some(h) = h.filter(|h| h.is_finished()) else {
+        return;
+    };
+    let Ok(Some(r)) = h.join() else { return };
+    if r.source_stopped {
+        if let Err(e) = &r.result {
+            eprintln!("\nnote: {e}.");
+            eprintln!("      Startup update checks are paused. `lanscope update --source OWNER/REPO` sets a new source.");
+        }
+    } else if let (true, Ok(update::Check::Available(rel))) = (r.announce, &r.result) {
+        eprintln!(
+            "\nLanScope {} is available (you have {}). Run `lanscope update` to install it.",
+            rel.version,
+            update::CURRENT_VERSION
+        );
+    }
+    // Network trouble at startup stays quiet; `lanscope update` reports it.
+}
+
+fn update_cmd(
+    check_only: bool,
+    yes: bool,
+    auto: Option<OnOff>,
+    source: Option<String>,
+    skip: bool,
+    status: bool,
+) -> Result<()> {
+    let mut settings = update::Settings::load();
+    let changing = auto.is_some() || source.is_some();
+    if let Some(a) = auto {
+        settings.check_on_launch = matches!(a, OnOff::On);
+        settings.asked = true;
+        println!(
+            "Checking for updates at startup is now {}.",
+            if settings.check_on_launch {
+                "on"
+            } else {
+                "off"
+            }
+        );
+    }
+    if let Some(src) = source {
+        let src = src
+            .trim()
+            .trim_start_matches("https://github.com/")
+            .trim_end_matches('/');
+        let new = match src {
+            "" | "default" | "official" => None,
+            s => Some(s.to_string()),
+        };
+        settings.set_repo(new)?;
+        println!("Updates now come from github.com/{}.", settings.repo());
+    }
+    if changing {
+        settings.save().context("saving update settings")?;
+    }
+    if status {
+        println!("Version:          {}", update::CURRENT_VERSION);
+        println!("Update source:    github.com/{}", settings.repo());
+        println!(
+            "Check at startup: {}",
+            match (settings.check_on_launch, settings.source_gone()) {
+                (false, _) => "off".to_string(),
+                (true, true) => "paused — the update source wasn't found".to_string(),
+                (true, false) => "on".to_string(),
+            }
+        );
+        let when = |t: Option<chrono::DateTime<chrono::Utc>>| {
+            t.map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "never".into())
+        };
+        println!("Last check:       {}", when(settings.last_success));
+        if settings.failures > 0 {
+            println!(
+                "Failed checks:    {} in a row (last {})",
+                settings.failures,
+                when(settings.last_failure)
+            );
+        }
+        if let Some(v) = &settings.skip_version {
+            println!("Skipped version:  {v}");
+        }
+        if let Some(p) = update::Settings::path() {
+            println!("Settings file:    {}", p.display());
+        }
+    }
+    if (changing || status) && !check_only && !yes && !skip {
+        return Ok(());
+    }
+
+    eprintln!("Checking github.com/{} …", settings.repo());
+    let check =
+        update::manual_check(Duration::from_secs(20)).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rel = match check {
+        update::Check::UpToDate { latest } => {
+            println!(
+                "LanScope {} is up to date (latest release: {latest}).",
+                update::CURRENT_VERSION
+            );
+            return Ok(());
+        }
+        update::Check::Available(r) => r,
+    };
+    println!(
+        "LanScope {} is available (you have {}).",
+        rel.version,
+        update::CURRENT_VERSION
+    );
+    if let Some(when) = rel.published {
+        println!(
+            "Released {}",
+            when.with_timezone(&chrono::Local).format("%Y-%m-%d")
+        );
+    }
+    println!("{}", rel.page);
+    let notes = rel.notes.trim();
+    if !notes.is_empty() {
+        println!();
+        for line in notes.lines().take(25) {
+            println!("  {line}");
+        }
+        if notes.lines().count() > 25 {
+            println!("  … (full notes on the release page)");
+        }
+        println!();
+    }
+    if skip {
+        let mut s = update::Settings::load();
+        s.skip_version = Some(rel.version.to_string());
+        s.save()?;
+        println!("LanScope won't mention {} at startup again.", rel.version);
+        return Ok(());
+    }
+    if check_only {
+        return Ok(());
+    }
+    if let Some(why) = rel.install_blocker().or_else(update::self_update_blocker) {
+        println!("Can't update automatically: {why}.");
+        println!("Download it from {}", rel.page);
+        return Ok(());
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            println!("Run `lanscope update --yes` to install it.");
+            return Ok(());
+        }
+        eprint!("Install LanScope {} now? [y/N] ", rel.version);
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Not installed.");
+            return Ok(());
+        }
+    }
+    let asset = rel.asset.as_ref().expect("checked by install_blocker");
+    let bar = ProgressBar::new(asset.size.max(1));
+    bar.set_style(
+        ProgressStyle::with_template("{bar:30} {bytes}/{total_bytes} {bytes_per_sec}")
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+    );
+    let result = update::install(&rel, |done, total| {
+        bar.set_length(total.max(1));
+        bar.set_position(done);
+    });
+    bar.finish_and_clear();
+    let installed = result?;
+    println!(
+        "Installed LanScope {} (checksum verified):",
+        installed.version
+    );
+    for p in &installed.replaced {
+        println!("  {}", p.display());
+    }
+    println!("Restart any LanScope windows that are open to use the new version.");
+    Ok(())
 }
 
 fn interfaces() -> Result<()> {

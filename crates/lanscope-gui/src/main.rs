@@ -7,6 +7,7 @@ mod extras;
 mod launch;
 mod monitors;
 mod tools;
+mod updates;
 
 use eframe::egui;
 

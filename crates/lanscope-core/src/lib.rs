@@ -39,6 +39,7 @@ pub mod scanner;
 pub mod shares;
 pub mod snmp;
 pub mod targets;
+pub mod update;
 pub mod upnp;
 #[cfg(windows)]
 mod winping;

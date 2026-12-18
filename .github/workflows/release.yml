@@ -8,7 +8,7 @@ on:
       tag:
         description: "Version tag to create and release (e.g. v0.1.0)"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
 
 permissions:
   contents: write
@@ -76,6 +76,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Checksums (the in-app updater refuses releases without them)
+        run: |
+          cd dist
+          sha256sum lanscope-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - run: ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
