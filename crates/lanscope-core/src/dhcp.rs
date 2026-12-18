@@ -52,9 +52,8 @@ pub fn build_discover(xid: u32, mac: Mac) -> Vec<u8> {
 }
 
 fn ipv4s(b: &[u8]) -> Vec<Ipv4Addr> {
-    b.chunks_exact(4)
-        .map(|c| Ipv4Addr::new(c[0], c[1], c[2], c[3]))
-        .collect()
+    let (chunks, _) = b.as_chunks::<4>();
+    chunks.iter().map(|c| Ipv4Addr::from(*c)).collect()
 }
 
 /// Parse a DHCPOFFER answering `xid`.
