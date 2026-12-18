@@ -322,6 +322,7 @@ pub async fn ssh_info(ip: IpAddr, profile: &Profile, secrets: &Secrets) -> Resul
 /// Reads OS, hardware, disks and the signed-in user over CIM (WS-Man, then DCOM).
 /// Target, user name and password come from environment variables, never the command line.
 pub const WMI_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $target = $env:LANSCOPE_TARGET
 $isLocal = @('127.0.0.1', '::1', 'localhost', $env:COMPUTERNAME) -contains $target
 $s = $null
@@ -362,6 +363,60 @@ try {
   cpu = $cpu.Name; cores = $cpu.NumberOfLogicalProcessors; disks = $disks
 } | ConvertTo-Json -Compress -Depth 4
 "#;
+
+/// PowerShell `-EncodedCommand` form: base64 of the UTF-16LE script. (A script piped to
+/// `-Command -` is run line by line, which breaks multi-line blocks.)
+pub fn encode_powershell(script: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// The useful part of a PowerShell error message.
+pub fn powershell_error(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("At line")
+                && !l.starts_with('+')
+                && !l.starts_with("CategoryInfo")
+                && !l.starts_with("FullyQualifiedErrorId")
+                && !l.starts_with("#< CLIXML")
+        })
+        .take(2)
+        .collect();
+    if lines.is_empty() {
+        "PowerShell reported an error".into()
+    } else {
+        lines.join(" ")
+    }
+}
 
 #[derive(Deserialize)]
 struct WmiDisk {
@@ -466,20 +521,21 @@ pub fn parse_wmi_json(text: &str) -> Result<RemoteInfo> {
 pub async fn wmi_info(ip: IpAddr, cred: Option<(&Profile, &Secrets)>) -> Result<RemoteInfo> {
     #[cfg(windows)]
     {
-        use tokio::io::AsyncWriteExt;
         let mut cmd = tokio::process::Command::new("powershell.exe");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            "-",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+            &encode_powershell(WMI_SCRIPT),
         ])
         .env("LANSCOPE_TARGET", ip.to_string())
         .env_remove("LANSCOPE_USER")
         .env_remove("LANSCOPE_PASS")
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .creation_flags(0x0800_0000)
@@ -491,22 +547,16 @@ pub async fn wmi_info(ip: IpAddr, cred: Option<(&Profile, &Secrets)>) -> Result<
             cmd.env("LANSCOPE_USER", &p.username)
                 .env("LANSCOPE_PASS", s.password.clone().unwrap_or_default());
         }
-        let mut child = cmd.spawn().context("starting PowerShell")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(WMI_SCRIPT.as_bytes()).await?;
-        }
+        let child = cmd.spawn().context("starting PowerShell")?;
         let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
             .await
             .map_err(|_| anyhow!("WMI query timed out"))??;
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || stdout.trim().is_empty() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let first = err
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with("At line") && !l.starts_with('+'))
-                .unwrap_or("PowerShell reported an error");
-            bail!("WMI query failed: {first}");
+            bail!(
+                "WMI query failed: {}",
+                powershell_error(&String::from_utf8_lossy(&out.stderr))
+            );
         }
         let json = stdout
             .lines()
@@ -558,11 +608,25 @@ mod tests {
         assert!(parse_wmi_json("garbage").is_err());
     }
 
+    #[test]
+    fn powershell_encoding() {
+        // Known value: "dir" → UTF-16LE 64 00 69 00 72 00
+        assert_eq!(encode_powershell("dir"), "ZABpAHIA");
+        assert_eq!(encode_powershell("ab"), "YQBiAA==");
+        assert_eq!(
+            powershell_error("Get-CimInstance : Access is denied.\nAt line:1 char:1\n+ Get-Cim\n    + CategoryInfo : x"),
+            "Get-CimInstance : Access is denied."
+        );
+    }
+
     /// On Windows CI this runs the real PowerShell script against the local machine.
     #[cfg(windows)]
     #[tokio::test]
     async fn wmi_local_machine() {
-        let i = wmi_info("127.0.0.1".parse().unwrap(), None).await.unwrap();
+        let i = match wmi_info("127.0.0.1".parse().unwrap(), None).await {
+            Ok(i) => i,
+            Err(e) => panic!("{e:#}"),
+        };
         assert!(i.os.unwrap().contains("Windows"));
         assert!(i.cores.unwrap_or(0) > 0);
     }
