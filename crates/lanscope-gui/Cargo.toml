@@ -12,6 +12,7 @@ name = "lanscope-gui"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 chrono = "0.4.46"
 eframe = { version = "0.38.1", features = ["persistence"] }
 egui_extras = "0.38.1"

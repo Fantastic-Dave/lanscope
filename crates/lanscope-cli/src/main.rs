@@ -90,12 +90,143 @@ enum Command {
         #[arg(short = 'p', long, default_value_t = 80)]
         port: u16,
     },
+    /// Query an SNMP agent: system info, any OIDs, table walks or its ARP table
+    Snmp {
+        /// IP address or host name
+        host: String,
+        #[command(flatten)]
+        auth: SnmpAuth,
+        /// Walk this OID subtree (e.g. 1.3.6.1.2.1.2.2.1.2 for interface names)
+        #[arg(long, value_name = "OID")]
+        walk: Option<String>,
+        /// Get these OIDs
+        #[arg(long, value_name = "OID", num_args = 1..)]
+        get: Vec<String>,
+        /// Print the device's ARP table (IP → MAC), e.g. of a router
+        #[arg(long)]
+        arp: bool,
+    },
+    /// Ask a machine about itself over SSH or WMI using a saved credential
+    Query {
+        /// IP address or host name
+        host: Option<String>,
+        /// Saved SSH or Windows credential (see `lanscope creds`); Windows without
+        /// --cred uses your own Windows login
+        #[arg(long, value_name = "NAME")]
+        cred: Option<String>,
+        /// Query Windows over WMI/CIM instead of SSH
+        #[arg(long)]
+        wmi: bool,
+        /// Run this command over SSH instead of collecting system information
+        #[arg(last = true)]
+        command: Vec<String>,
+        /// Forget the remembered SSH host key of this address and exit
+        #[arg(long, value_name = "HOST")]
+        forget_host_key: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find the DHCP servers on the network (detects rogue servers); needs admin/root
+    Dhcp {
+        /// Seconds to wait for offers
+        #[arg(short, long, default_value_t = 3)]
+        wait: u64,
+        /// Send to this address instead of broadcasting (testing / relays)
+        #[arg(long, hide = true)]
+        to: Option<std::net::SocketAddr>,
+    },
+    /// Saved credentials for SNMPv3, SSH and Windows queries
+    #[command(visible_alias = "cred")]
+    Creds {
+        #[command(subcommand)]
+        action: Option<CredsCmd>,
+    },
     /// Remembered devices: list, name, comment or forget them
     #[command(visible_alias = "dev")]
     Devices {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
     },
+}
+
+#[derive(Args, Clone, Default)]
+struct SnmpAuth {
+    /// SNMP v1/v2c community
+    #[arg(short = 'C', long, default_value = "public")]
+    community: String,
+    /// Use SNMP v1 instead of v2c
+    #[arg(long)]
+    v1: bool,
+    /// Use a saved SNMPv3 credential (see `lanscope creds`)
+    #[arg(long, value_name = "NAME")]
+    cred: Option<String>,
+    /// SNMPv3 user name (passphrases from LANSCOPE_SNMP_AUTH_PASS / LANSCOPE_SNMP_PRIV_PASS)
+    #[arg(long)]
+    v3_user: Option<String>,
+    /// SNMPv3 auth protocol: none, md5, sha, sha224, sha256, sha384, sha512
+    #[arg(long, default_value = "sha")]
+    v3_auth: String,
+    /// SNMPv3 privacy protocol: none, des, aes
+    #[arg(long, default_value = "aes")]
+    v3_priv: String,
+}
+
+impl SnmpAuth {
+    fn security(&self) -> Result<lanscope_core::snmp::Security> {
+        use lanscope_core::snmp::{Security, V3};
+        if let Some(name) = &self.cred {
+            return lanscope_core::credentials::Store::load_default().snmp_security(name);
+        }
+        if let Some(user) = &self.v3_user {
+            let auth: lanscope_core::snmp::AuthProtocol = self.v3_auth.parse()?;
+            let privacy: lanscope_core::snmp::PrivProtocol = self.v3_priv.parse()?;
+            let env = |k: &str| std::env::var(k).unwrap_or_default();
+            return Ok(Security::V3(V3 {
+                user: user.clone(),
+                auth,
+                auth_pass: env("LANSCOPE_SNMP_AUTH_PASS"),
+                privacy,
+                priv_pass: env("LANSCOPE_SNMP_PRIV_PASS"),
+            }));
+        }
+        Ok(if self.v1 {
+            Security::V1(self.community.clone())
+        } else {
+            Security::V2c(self.community.clone())
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum CredsCmd {
+    /// List saved credentials (passwords are never shown)
+    List,
+    /// Add or update a credential; passwords are asked for interactively
+    Add {
+        /// A name for this credential, e.g. "switches" or "office-admin"
+        name: String,
+        /// snmpv3, ssh or windows
+        #[arg(long, value_parser = ["snmpv3", "ssh", "windows"])]
+        kind: String,
+        /// User name (Windows: DOMAIN\user or .\user)
+        #[arg(long)]
+        user: String,
+        /// SNMPv3 auth protocol
+        #[arg(long, default_value = "sha")]
+        auth: String,
+        /// SNMPv3 privacy protocol
+        #[arg(long, default_value = "aes")]
+        privacy: String,
+        /// SSH port
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        /// SSH private key file
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+    /// Delete a credential and its stored passwords
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -176,6 +307,15 @@ struct ScanArgs {
     /// SNMP read community
     #[arg(long, default_value = "public", value_name = "COMMUNITY")]
     snmp_community: String,
+    /// Use this saved SNMPv3 credential instead of the community (see `lanscope creds`)
+    #[arg(long, value_name = "NAME")]
+    snmp_cred: Option<String>,
+    /// Also read this router's ARP table over SNMP (repeatable); the gateway is always read
+    #[arg(long = "router", value_name = "IP")]
+    routers: Vec<IpAddr>,
+    /// Don't read routers' ARP tables
+    #[arg(long)]
+    no_router_arp: bool,
     /// Skip UPnP/SSDP device descriptions
     #[arg(long)]
     no_upnp: bool,
@@ -243,6 +383,23 @@ async fn main() {
         Some(Command::Scan(a)) => scan(a).await,
         Some(Command::Interfaces) => interfaces(),
         Some(Command::Devices { action }) => devices(action.unwrap_or(DevicesCmd::List)),
+        Some(Command::Snmp {
+            host,
+            auth,
+            walk,
+            get,
+            arp,
+        }) => snmp_cmd(&host, &auth, walk, get, arp).await,
+        Some(Command::Creds { action }) => creds(action.unwrap_or(CredsCmd::List)),
+        Some(Command::Dhcp { wait, to }) => dhcp_cmd(wait, to).await,
+        Some(Command::Query {
+            host,
+            cred,
+            wmi,
+            command,
+            forget_host_key,
+            json,
+        }) => query_cmd(host, cred, wmi, command, forget_host_key, json).await,
         Some(Command::Watch {
             scan,
             every,
@@ -358,6 +515,15 @@ fn plan(a: &ScanArgs) -> Result<(Vec<IpAddr>, ScanOptions)> {
         mdns: !a.no_mdns && !a.fast,
         snmp: !a.no_snmp && !a.fast,
         snmp_community: a.snmp_community.clone(),
+        snmp_credential: a.snmp_cred.clone(),
+        snmp_v3: match &a.snmp_cred {
+            Some(name) => {
+                Some(lanscope_core::credentials::Store::load_default().snmp_security(name)?)
+            }
+            None => None,
+        },
+        router_arp: !a.no_router_arp && !a.fast,
+        routers: a.routers.clone(),
         upnp: !a.no_upnp && !a.fast,
         shares: !a.no_shares && !a.fast,
         hidden_shares: a.hidden_shares,
@@ -483,6 +649,14 @@ async fn scan(a: ScanArgs) -> Result<()> {
         if new_count > 0 {
             eprintln!("{new_count} new device(s) not seen in earlier scans");
         }
+        for h in hosts.iter().filter(|h| !h.mac_conflict.is_empty()) {
+            eprintln!(
+                "warning: possible IP address conflict on {}: {} {}",
+                h.ip,
+                h.mac.map(|m| m.to_string()).unwrap_or_default(),
+                h.conflict_text().unwrap_or_default()
+            );
+        }
     }
     Ok(())
 }
@@ -599,6 +773,9 @@ fn print_table(hosts: &[Host]) {
         if h.is_new {
             name.push_str(" NEW");
         }
+        if !h.mac_conflict.is_empty() {
+            name.push_str(" ⚠ CONFLICT");
+        }
         let ip_cell = Cell::new(h.ip);
         let ip_cell = match (color, h.alive, h.is_new) {
             (true, true, true) => ip_cell.fg(Color::Yellow),
@@ -647,6 +824,275 @@ fn print_table(hosts: &[Host]) {
         t.add_row(row);
     }
     println!("{t}");
+}
+
+async fn snmp_cmd(
+    host: &str,
+    auth: &SnmpAuth,
+    walk: Option<String>,
+    get: Vec<String>,
+    arp: bool,
+) -> Result<()> {
+    use lanscope_core::snmp::{self, Session};
+    let ip = *targets::parse_targets(host)?
+        .first()
+        .context("no address")?;
+    let sec = auth.security()?;
+    let wait = Duration::from_secs(2);
+    if arp {
+        let table = snmp::arp_table(ip, &sec, wait).await?;
+        for (a, m) in &table {
+            println!("{a:<15}  {m}  {}", m.vendor().unwrap_or_default());
+        }
+        eprintln!("{} entries", table.len());
+        return Ok(());
+    }
+    if let Some(root) = walk {
+        let root = snmp::parse_oid(&root)?;
+        let mut s = Session::new(ip, sec, wait).await?;
+        for (o, v) in s.walk(&root, 10_000).await? {
+            println!(
+                "{} = {}",
+                snmp::oid_string(&o),
+                v.text().unwrap_or_else(|| format!("{v:?}"))
+            );
+        }
+        return Ok(());
+    }
+    if !get.is_empty() {
+        let oids = get
+            .iter()
+            .map(|o| snmp::parse_oid(o))
+            .collect::<Result<Vec<_>>>()?;
+        let mut s = Session::new(ip, sec, wait).await?;
+        for (o, v) in s.get(&oids).await? {
+            println!(
+                "{} = {}",
+                snmp::oid_string(&o),
+                v.text().unwrap_or_else(|| format!("{v:?}"))
+            );
+        }
+        return Ok(());
+    }
+    let info = snmp::system_info(ip, &sec, wait).await?;
+    let row = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            println!("{k:<12} {v}");
+        }
+    };
+    row("Name", info.name);
+    row("Description", info.description);
+    row("Location", info.location);
+    row("Contact", info.contact);
+    row("Uptime", info.uptime_secs.map(snmp::format_uptime));
+    Ok(())
+}
+
+async fn query_cmd(
+    host: Option<String>,
+    cred: Option<String>,
+    wmi: bool,
+    command: Vec<String>,
+    forget: Option<String>,
+    json: bool,
+) -> Result<()> {
+    use lanscope_core::credentials::{Kind, Store};
+    use lanscope_core::remote;
+    if let Some(h) = forget {
+        if remote::forget_host_key(&h)? {
+            println!("Forgot the SSH host key of {h}.");
+        } else {
+            println!("No SSH host key was remembered for {h}.");
+        }
+        return Ok(());
+    }
+    let host = host.context("give a host to query")?;
+    let ip = *targets::parse_targets(&host)?
+        .first()
+        .context("no address")?;
+    let store = Store::load_default();
+    let profile = match &cred {
+        Some(name) => Some(
+            store
+                .get(name)
+                .cloned()
+                .with_context(|| format!("no saved credential named '{name}'"))?,
+        ),
+        None => None,
+    };
+    let secrets = match &cred {
+        Some(name) => store.secrets(name)?,
+        None => Default::default(),
+    };
+    let use_wmi = wmi || profile.as_ref().is_some_and(|p| p.kind == Kind::Windows);
+    let info = if use_wmi {
+        remote::wmi_info(ip, profile.as_ref().map(|p| (p, &secrets))).await?
+    } else {
+        let p = profile.context("SSH needs a saved credential: --cred NAME")?;
+        if !command.is_empty() {
+            let (out, code) = remote::ssh_run(
+                ip,
+                &p,
+                &secrets,
+                &command.join(" "),
+                Duration::from_secs(15),
+            )
+            .await?;
+            print!("{out}");
+            if let Some(c) = code.filter(|c| *c != 0) {
+                std::process::exit(c as i32);
+            }
+            return Ok(());
+        }
+        remote::ssh_info(ip, &p, &secrets).await?
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        for (k, v) in info.rows() {
+            println!("{k:<17} {v}");
+        }
+        eprintln!("(via {})", info.method);
+    }
+    Ok(())
+}
+
+async fn dhcp_cmd(wait: u64, to: Option<std::net::SocketAddr>) -> Result<()> {
+    use lanscope_core::dhcp;
+    let wait = Duration::from_secs(wait.max(1));
+    eprintln!("Looking for DHCP servers ({}s)…", wait.as_secs());
+    let offers = match to {
+        Some(t) => dhcp::discover_via(&[t], wait).await?,
+        None => dhcp::discover(wait).await?,
+    };
+    if offers.is_empty() {
+        println!("No DHCP server answered.");
+        return Ok(());
+    }
+    let mut t = Table::new();
+    t.load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+        .set_header([
+            "Server", "Offered", "Mask", "Router", "DNS", "Lease", "Domain",
+        ]);
+    let ips = |v: &[std::net::Ipv4Addr]| {
+        v.iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for o in &offers {
+        let server = if o.from != std::net::IpAddr::V4(o.server) {
+            format!("{} (via {})", o.server, o.from)
+        } else {
+            o.server.to_string()
+        };
+        t.add_row([
+            server,
+            o.offered.to_string(),
+            o.subnet_mask.map(|m| m.to_string()).unwrap_or_default(),
+            ips(&o.routers),
+            ips(&o.dns),
+            o.lease_secs
+                .map(|s| lanscope_core::snmp::format_uptime(s as u64))
+                .unwrap_or_default(),
+            o.domain.clone().unwrap_or_default(),
+        ]);
+    }
+    println!("{t}");
+    if dhcp::rogue_suspected(&offers) {
+        eprintln!(
+            "warning: {} DHCP servers answered. Usually there should be one — check for a rogue or misconfigured server.",
+            offers.len()
+        );
+    }
+    Ok(())
+}
+
+fn prompt_secret(label: &str) -> Result<Option<String>> {
+    let p = rpassword::prompt_password(format!("{label} (leave empty to keep/skip): "))?;
+    Ok((!p.is_empty()).then_some(p))
+}
+
+fn creds(action: CredsCmd) -> Result<()> {
+    use lanscope_core::credentials::{Kind, Profile, Secrets, Store};
+    let mut store = Store::load_default();
+    match action {
+        CredsCmd::List => {
+            let mut t = Table::new();
+            t.load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+                .set_header(["Name", "Type", "User", "Details"]);
+            for p in store.profiles() {
+                let details = match p.kind {
+                    Kind::Snmpv3 => format!(
+                        "auth {}, privacy {}",
+                        p.snmp_auth.label(),
+                        p.snmp_privacy.label()
+                    ),
+                    Kind::Ssh => match &p.key_file {
+                        Some(k) => format!("port {}, key {}", p.port, k.display()),
+                        None => format!("port {}", p.port),
+                    },
+                    Kind::Windows => String::new(),
+                };
+                t.add_row([
+                    p.name.clone(),
+                    p.kind.label().into(),
+                    p.username.clone(),
+                    details,
+                ]);
+            }
+            println!("{t}");
+            eprintln!("Passwords are kept in the {}.", store.secret_backend_name());
+        }
+        CredsCmd::Add {
+            name,
+            kind,
+            user,
+            auth,
+            privacy,
+            port,
+            key,
+        } => {
+            let kind = match kind.as_str() {
+                "snmpv3" => Kind::Snmpv3,
+                "ssh" => Kind::Ssh,
+                _ => Kind::Windows,
+            };
+            let mut p = Profile::new(&name, kind, &user);
+            p.port = port;
+            p.key_file = key;
+            let mut secrets = Secrets::default();
+            match kind {
+                Kind::Snmpv3 => {
+                    p.snmp_auth = auth.parse()?;
+                    p.snmp_privacy = privacy.parse()?;
+                    if p.snmp_auth != lanscope_core::snmp::AuthProtocol::None {
+                        secrets.password = prompt_secret("Authentication passphrase")?;
+                    }
+                    if p.snmp_privacy != lanscope_core::snmp::PrivProtocol::None {
+                        secrets.privacy = prompt_secret("Privacy passphrase")?;
+                    }
+                }
+                Kind::Ssh if p.key_file.is_some() => {
+                    secrets.password = prompt_secret("Key passphrase")?;
+                }
+                _ => secrets.password = prompt_secret("Password")?,
+            }
+            store.save(p, &secrets)?;
+            println!(
+                "Saved '{name}' (passwords in the {}).",
+                store.secret_backend_name()
+            );
+        }
+        CredsCmd::Remove { name } => {
+            if store.remove(&name)? {
+                println!("Removed '{name}'.");
+            } else {
+                bail!("no saved credential named '{name}'");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_interval(s: &str) -> std::result::Result<Duration, String> {

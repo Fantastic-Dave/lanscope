@@ -90,7 +90,7 @@ pub fn write<W: Write>(w: &mut W, format: Format, hosts: &[Host]) -> anyhow::Res
     }
 }
 
-const HEADERS: [&str; 26] = [
+const HEADERS: [&str; 27] = [
     "IP",
     "Status",
     "Found by",
@@ -117,9 +117,10 @@ const HEADERS: [&str; 26] = [
     "HTTP server",
     "TLS certificate",
     "First seen",
+    "IP conflict",
 ];
 
-fn row(h: &Host) -> [String; 26] {
+fn row(h: &Host) -> [String; 27] {
     let o = |s: &Option<String>| s.clone().unwrap_or_default();
     [
         h.ip.to_string(),
@@ -160,6 +161,7 @@ fn row(h: &Host) -> [String; 26] {
         h.first_seen
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default(),
+        h.conflict_text().unwrap_or_default(),
     ]
 }
 

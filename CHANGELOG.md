@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+### New
+- **Saved credentials** for SSH, Windows and SNMPv3 (`lanscope creds`, **Tools → Credentials**). Passwords are stored in Windows Credential Manager, macOS Keychain or the Linux Secret Service; `LANSCOPE_SECRETS=file` gives headless servers a private file instead.
+- **SNMPv3**: authentication with MD5, SHA-1, SHA-224/256/384/512 and privacy with DES or AES-128, with clear errors for unknown users, wrong passphrases or protocols. Choose a v3 credential for scans in Options or with `--snmp-cred`.
+- **`lanscope snmp`**: system info, `--get` any OIDs, `--walk` tables, `--arp` to print a device's ARP table.
+- **MACs beyond your subnet**: the gateway's ARP table (plus any `--router`) is read over SNMP so hosts on other subnets get MAC addresses and vendors, and hosts only the router sees are found (shown as found via "router").
+- **Remote queries**: **SSH** (password or key, trust-on-first-use host keys) reports OS, kernel, uptime, CPU, memory, disks and users, or runs any command; **WMI/CIM** on Windows reports edition, build, model, serial, CPU, memory, disks and the signed-in user. In the details window (**Remote information**) and as `lanscope query`.
+- **DHCP server discovery**: `lanscope dhcp` and **Tools → Find DHCP servers** list every server that offers an address (without taking one) and warn when more than one answers — a rogue DHCP server.
+- **IP conflict detection**: when the ARP cache, NetBIOS or the router report different MAC addresses for one IP, the host gets an **IP CONFLICT** badge, a warning and an "IP conflict" export column.
+
+### Fixed
+- SNMP v1 agents that reject a whole request because of one missing object are now asked object by object.
+
 ## 0.3.0
 
 ### New

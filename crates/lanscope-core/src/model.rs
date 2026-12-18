@@ -24,6 +24,8 @@ pub enum FoundBy {
     Tcp,
     /// Present in the ARP/neighbour cache — the host ignores ping and TCP but answers ARP.
     Arp,
+    /// Listed in a router's ARP table (read over SNMP).
+    Router,
 }
 
 impl fmt::Display for FoundBy {
@@ -33,6 +35,7 @@ impl fmt::Display for FoundBy {
             FoundBy::Icmp => "ping",
             FoundBy::Tcp => "tcp",
             FoundBy::Arp => "arp",
+            FoundBy::Router => "router",
         })
     }
 }
@@ -89,6 +92,8 @@ pub struct Host {
     pub kind: Option<DeviceKind>,
     /// IPv6 addresses seen for the same MAC address.
     pub ipv6: Vec<Ipv6Addr>,
+    /// Other MAC addresses that also claimed this IP address — a likely address conflict.
+    pub mac_conflict: Vec<Mac>,
     /// Visible SMB shared folders and printers.
     pub shares: Vec<Share>,
     /// Certificate presented on the first HTTPS port.
@@ -136,6 +141,7 @@ impl Host {
             wsd: None,
             kind: None,
             ipv6: Vec::new(),
+            mac_conflict: Vec::new(),
             shares: Vec::new(),
             tls: None,
             alias: None,
@@ -155,6 +161,37 @@ impl Host {
     /// Best available name: the user's own label, then names found by the scan.
     pub fn display_name(&self) -> Option<&str> {
         self.alias.as_deref().or_else(|| self.found_name())
+    }
+
+    /// Record that `other` also answered for this address (an IP conflict) unless it is
+    /// the known MAC.
+    pub fn note_mac_claim(&mut self, other: Mac) {
+        if other.is_valid_unicast()
+            && self.mac != Some(other)
+            && !self.mac_conflict.contains(&other)
+        {
+            if self.mac.is_none() {
+                self.set_mac(other);
+            } else {
+                self.mac_conflict.push(other);
+            }
+        }
+    }
+
+    /// "Also claimed by AA:BB:… (Vendor)" for display.
+    pub fn conflict_text(&self) -> Option<String> {
+        if self.mac_conflict.is_empty() {
+            return None;
+        }
+        let list: Vec<String> = self
+            .mac_conflict
+            .iter()
+            .map(|m| match m.vendor() {
+                Some(v) => format!("{m} ({v})"),
+                None => m.to_string(),
+            })
+            .collect();
+        Some(format!("also claimed by {}", list.join(", ")))
     }
 
     /// Best name discovered on the network: DNS, NetBIOS, mDNS, SNMP, UPnP.
@@ -219,4 +256,26 @@ pub struct Summary {
     pub open_ports: usize,
     pub elapsed_ms: u128,
     pub cancelled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_claims_and_conflicts() {
+        let mut h = Host::new("192.168.1.50".parse().unwrap());
+        let a: Mac = "00:11:32:aa:bb:cc".parse().unwrap();
+        let b: Mac = "3c:22:fb:01:02:03".parse().unwrap();
+        h.note_mac_claim(a); // first claim just fills the MAC
+        assert_eq!(h.mac, Some(a));
+        assert!(h.mac_conflict.is_empty());
+        h.note_mac_claim(a); // same MAC again: no conflict
+        h.note_mac_claim(Mac::ZERO); // junk ignored
+        assert!(h.conflict_text().is_none());
+        h.note_mac_claim(b);
+        h.note_mac_claim(b);
+        assert_eq!(h.mac_conflict, vec![b]);
+        assert!(h.conflict_text().unwrap().contains("3C:22:FB:01:02:03"));
+    }
 }

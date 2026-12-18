@@ -1,12 +1,14 @@
 //! The main window.
 
 use crate::alerts;
+use crate::extras::{self, CredForm, DhcpWindow, RemoteQueries};
 use crate::launch::{self, Remote};
 use crate::monitors::Monitor;
 use crate::tools::{self, Tool};
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
+use lanscope_core::credentials::{self, Store};
 use lanscope_core::iface::{self, LocalNetwork};
 use lanscope_core::shares::ShareKind;
 use lanscope_core::{
@@ -241,6 +243,12 @@ pub struct App {
     remote_ask: Option<RemoteAsk>,
     notices_tx: mpsc::Sender<(String, bool)>,
     notices_rx: mpsc::Receiver<(String, bool)>,
+    creds: Store,
+    cred_form: CredForm,
+    show_creds: bool,
+    dhcp_win: DhcpWindow,
+    remote: RemoteQueries,
+    routers_text: String,
 }
 
 impl App {
@@ -304,6 +312,12 @@ impl App {
             remote_ask: None,
             notices_tx,
             notices_rx,
+            creds: Store::load_default(),
+            cred_form: CredForm::default(),
+            show_creds: false,
+            dhcp_win: DhcpWindow::default(),
+            remote: RemoteQueries::default(),
+            routers_text: String::new(),
         }
     }
 
@@ -355,6 +369,15 @@ impl App {
         };
         let mut opts = self.settings.opts.clone();
         opts.ports = ports;
+        if let Some(name) = opts.snmp_credential.clone() {
+            match self.creds.snmp_security(&name) {
+                Ok(sec) => opts.snmp_v3 = Some(sec),
+                Err(e) => {
+                    self.message = Some((format!("SNMPv3 credential: {e:#}"), true));
+                    return;
+                }
+            }
+        }
         opts.report_dead = self.settings.show_dead || ips.len() == 1;
 
         let (tx, rx) = mpsc::channel();
@@ -853,6 +876,15 @@ impl App {
                     ui.close();
                     self.show_tools = true;
                 }
+                if ui.button("Credentials…").clicked() {
+                    ui.close();
+                    self.show_creds = true;
+                }
+                ui.separator();
+                if ui.button("Find DHCP servers…").clicked() {
+                    ui.close();
+                    self.dhcp_win.open = true;
+                }
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("About LanScope").clicked() {
@@ -1200,9 +1232,61 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut o.snmp, "SNMP, community");
                         ui.add_enabled(
-                            o.snmp,
+                            o.snmp && o.snmp_credential.is_none(),
                             egui::TextEdit::singleline(&mut o.snmp_community).desired_width(110.0),
                         );
+                    });
+                    ui.add_enabled_ui(o.snmp, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("    or SNMPv3 credential");
+                            let current = o
+                                .snmp_credential
+                                .clone()
+                                .unwrap_or_else(|| "none (use community)".into());
+                            egui::ComboBox::from_id_salt("snmpv3-cred")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut o.snmp_credential,
+                                        None,
+                                        "none (use community)",
+                                    );
+                                    for p in self.creds.of_kind(credentials::Kind::Snmpv3) {
+                                        ui.selectable_value(
+                                            &mut o.snmp_credential,
+                                            Some(p.name.clone()),
+                                            &p.name,
+                                        );
+                                    }
+                                });
+                        });
+                        ui.checkbox(
+                            &mut o.router_arp,
+                            "Read the gateway's ARP table (MACs for other subnets, IP conflicts)",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("    Extra routers");
+                            if self.routers_text.is_empty() && !o.routers.is_empty() {
+                                self.routers_text = o
+                                    .routers
+                                    .iter()
+                                    .map(|r| r.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.routers_text)
+                                    .hint_text("10.0.0.1, 10.1.0.1")
+                                    .desired_width(200.0),
+                            );
+                            if r.changed() {
+                                o.routers = self
+                                    .routers_text
+                                    .split([',', ' '])
+                                    .filter_map(|t| t.trim().parse().ok())
+                                    .collect();
+                            }
+                        });
                     });
                     ui.separator();
                     ui.heading("Alerts");
@@ -1320,6 +1404,15 @@ impl App {
                             }),
                         ),
                         ("Found by", h.found_by.map(|f| f.to_string())),
+                        (
+                            "⚠ IP conflict",
+                            h.conflict_text().map(|c| {
+                                format!(
+                                    "{} — {c}. Two devices may be using this address.",
+                                    h.mac.map(|m| m.to_string()).unwrap_or_default()
+                                )
+                            }),
+                        ),
                         ("DNS name", h.hostname.clone()),
                         ("NetBIOS name", h.netbios_name.clone()),
                         ("Workgroup", h.workgroup.clone()),
@@ -1439,6 +1532,9 @@ impl App {
                                     ui.end_row();
                                 }
                             });
+                    }
+                    if h.alive {
+                        self.remote.section(ui, &self.rt, &self.creds, ip);
                     }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
@@ -1796,6 +1892,18 @@ impl eframe::App for App {
             actions.push(a);
         }
         self.remote_window(&ctx);
+        if self.show_creds {
+            if let Some(m) = extras::credentials_window(
+                &ctx,
+                &mut self.show_creds,
+                &mut self.creds,
+                &mut self.cred_form,
+            ) {
+                self.message = Some(m);
+            }
+        }
+        self.dhcp_win.show(&self.rt, &ctx);
+        self.remote.pump();
         self.monitors.retain_mut(|m| m.show(&ctx));
         while let Ok((text, is_err)) = self.notices_rx.try_recv() {
             // Notification delivery problems shouldn't hide the scan's own message.
@@ -1848,6 +1956,9 @@ fn draw_cell(ui: &mut egui::Ui, col: Col, h: &Host, s: &CellStyle) {
                         .background_color(s.new_bg),
                 )
                 .on_hover_text("Not seen in any earlier scan");
+            }
+            if let Some(c) = h.conflict_text() {
+                extras::conflict_badge(ui, &c);
             }
             let mut name = h.display_name().unwrap_or("").to_string();
             if h.is_self {

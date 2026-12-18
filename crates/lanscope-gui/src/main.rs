@@ -3,6 +3,7 @@
 
 mod alerts;
 mod app;
+mod extras;
 mod launch;
 mod monitors;
 mod tools;

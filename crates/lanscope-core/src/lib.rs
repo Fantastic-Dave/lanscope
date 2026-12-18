@@ -19,6 +19,8 @@
 //! ```
 
 pub mod classify;
+pub mod credentials;
+pub mod dhcp;
 pub mod diff;
 pub mod export;
 pub mod iface;
@@ -32,6 +34,7 @@ pub mod netbios;
 pub mod notify;
 pub mod ports;
 pub mod probe;
+pub mod remote;
 pub mod scanner;
 pub mod shares;
 pub mod snmp;

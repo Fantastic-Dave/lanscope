@@ -23,6 +23,11 @@ Think SoftPerfect Network Scanner or Advanced IP Scanner, but GPL-licensed and c
 | **Latency monitor** | Live chart of round-trip time, **packet loss and jitter** for any host, with a quality verdict; `lanscope ping` on the command line. |
 | **Compare scans** | Compare current results with a saved scan, or two saved scans with `lanscope diff`: joined, left, address/name/port/share changes. |
 | **Remote control** | Windows: shut down, restart or send a message to a remote PC (with confirmation). |
+| **Remote queries** | Ask a machine about itself with saved credentials: **SSH** (Linux, macOS, NAS, routers — OS, kernel, uptime, CPU, memory, disks, users, or any command) and **WMI/CIM** on Windows (edition, build, model, serial number, CPU, memory, disks, signed-in user). |
+| **SNMPv3** | Full SNMP v1/v2c/v3 client — v3 with MD5, SHA-1 or SHA-2 authentication and DES or AES-128 privacy — plus table walks (`lanscope snmp --walk`). |
+| **Beyond your subnet** | Reads the router's ARP table over SNMP so hosts on **other subnets get MAC addresses** and vendors too, and finds hosts that only the router can see. |
+| **Network health** | **IP address conflicts** (two MACs claiming one address) and **rogue DHCP servers** (more than one answering a DHCP discovery). |
+| **Credentials** | Saved SSH, Windows and SNMPv3 credentials; passwords live in **Windows Credential Manager, macOS Keychain or the Linux Secret Service** — never in LanScope's own files. |
 | **Wake-on-LAN** | Send magic packets from the result list or to any MAC. |
 | **Open in…** | One click to open a host's web page, SSH, a shared folder, Remote Desktop or VNC — plus your own **custom tools** (`putty -ssh {ip}`, `ping -t {ip}`…). |
 | **Export** | CSV, JSON, TXT, XML, a **SQLite** database, or a self-contained HTML report; JSON results can be opened again later. |
@@ -92,6 +97,17 @@ lanscope watch 192.168.1.0/24 --every 5m   # report devices joining/leaving
 lanscope watch --every 10m --webhook https://ntfy.sh/my-lan-alerts
 lanscope diff monday.json friday.json      # what changed between two saved scans
 lanscope ping 192.168.1.1 -c 20            # latency, loss and jitter
+
+lanscope creds add nas --kind ssh --user admin            # asks for the password
+lanscope creds add switches --kind snmpv3 --user monitor --auth sha256 --privacy aes
+lanscope query 192.168.1.20 --cred nas                    # OS, uptime, disks, users…
+lanscope query 192.168.1.20 --cred nas -- df -h           # or any command
+lanscope query 192.168.1.30 --wmi                         # Windows, with your own login
+lanscope snmp 192.168.1.2 --cred switches                 # SNMPv3 system info
+lanscope snmp 192.168.1.1 --walk 1.3.6.1.2.1.2.2.1.2      # walk a table
+lanscope snmp 192.168.1.1 --arp                           # a router's ARP table
+lanscope scan 10.20.0.0/24 --snmp-cred switches --router 10.0.0.1
+sudo lanscope dhcp                                        # list DHCP servers
 lanscope wol 00:11:22:33:44:55             # Wake-on-LAN
 
 lanscope devices                           # everything seen in earlier scans
@@ -121,19 +137,35 @@ going with TCP and ARP discovery, which on a local network finds almost everythi
   sudo setcap cap_net_raw+ep target/release/lanscope       # or grant the binary raw sockets
   ```
 
+## Credentials and security
+
+* Passwords and passphrases are stored only in the operating system's credential store
+  (Windows Credential Manager, macOS Keychain, or the Secret Service on Linux desktops).
+  `credentials.json` holds only names, user names and protocol settings.
+* On a headless Linux server with no Secret Service, set `LANSCOPE_SECRETS=file` to keep them in
+  `secrets.json` next to it, readable only by your user (not encrypted — protect the account).
+* For scripts, SNMPv3 passphrases can also come from `LANSCOPE_SNMP_AUTH_PASS` and
+  `LANSCOPE_SNMP_PRIV_PASS`; they are never accepted as command-line arguments.
+* SSH host keys are trusted on first use and remembered; if a device's key later changes,
+  LanScope refuses to connect until you run `lanscope query --forget-host-key IP`.
+* WMI queries pass the password to PowerShell through the environment, not the command line.
+
 ## How a scan works
 
 1. **Discovery.** Each address is probed with ICMP and a handful of TCP ports in parallel
    (up to 256 hosts at once, with a cap on open sockets). The first answer wins.
 2. **ARP sweep.** Probing makes the OS resolve every local address with ARP. Afterwards LanScope
    reads the neighbour table: anything with a MAC address is up, even if it dropped every packet.
-3. **IPv6.** A ping to the all-nodes multicast address fills the IPv6 neighbour table; its
+3. **Router ARP.** If any address has no MAC yet (e.g. another subnet), the gateway's ARP table
+   — and any `--router` — is read over SNMP; it adds MACs, finds hosts only the router sees, and
+   exposes IP conflicts.
+4. **IPv6.** A ping to the all-nodes multicast address fills the IPv6 neighbour table; its
    entries are matched to devices by MAC address.
-4. **Details.** For each live host, in parallel: reverse DNS, NetBIOS, mDNS, SNMP, UPnP and
+5. **Details.** For each live host, in parallel: reverse DNS, NetBIOS, mDNS, SNMP, UPnP and
    WS-Discovery (from multicast searches sent at the start), the TCP port scan, then banners,
    HTTP/HTTPS titles and SMB shares for the open ports. Finally the device type is worked out
    from everything found.
-5. **Inventory.** Results are matched against devices seen before (by MAC address) to add your
+6. **Inventory.** Results are matched against devices seen before (by MAC address) to add your
    labels and flag newcomers.
 
 Results stream to the UI as events, so the table fills in live.
@@ -153,7 +185,8 @@ crates/
     inventory.rs   remembered devices     winping.rs   Windows ICMP API
     wsd.rs         WS-Discovery / ONVIF   classify.rs  device type guessing
     diff.rs        scan comparison        monitor.rs   latency / loss / jitter
-    notify.rs      webhook alerts
+    notify.rs      webhook alerts         credentials.rs  saved credentials
+    remote.rs      SSH and WMI queries    dhcp.rs      DHCP server discovery
   lanscope-cli/    `lanscope` command-line tool (clap, comfy-table, indicatif)
   lanscope-gui/    `lanscope-gui` desktop app (egui / eframe)
 ```
@@ -181,17 +214,13 @@ CI runs on Windows, macOS and Linux for every push and pull request.
 
 ## Roadmap
 
-Ideas that would bring it closer to SoftPerfect's feature set — contributions welcome:
+LanScope now covers SoftPerfect Network Scanner's main feature set. Ideas for the future —
+contributions welcome:
 
-- [x] SMB shares, SNMP, mDNS, UPnP, WS-Discovery/ONVIF, HTTPS certificates
-- [x] Remembered devices, custom names, new-device highlighting, repeat scans
-- [x] Join/leave alerts (desktop + webhook), scan comparison, `watch` mode
-- [x] Live latency/loss/jitter monitor, IPv6 addresses, device types
-- [x] TXT / XML / SQLite export, remote shutdown and messages (Windows)
-- [ ] SNMPv3 and saved credentials
-- [ ] WMI / remote registry / SSH / PowerShell queries
-- [ ] DHCP server and duplicate-IP detection
-- [ ] MAC addresses across routers (via the router's SNMP ARP table)
+- [ ] Active ARP probing (raw sockets) for certain duplicate-IP detection without a router
+- [ ] Remote registry editing and service control on Windows
+- [ ] Saved scan profiles (range + options) and scheduled exports
+- [ ] Translations
 
 ## Responsible use
 

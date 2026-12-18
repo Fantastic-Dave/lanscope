@@ -46,6 +46,17 @@ pub struct ScanOptions {
     /// SNMP system information (name, description, location, uptime).
     pub snmp: bool,
     pub snmp_community: String,
+    /// Saved SNMPv3 credential to use instead of the community (name in the credential
+    /// store). Resolve it into `snmp_v3` before scanning.
+    pub snmp_credential: Option<String>,
+    /// SNMPv3 security resolved from `snmp_credential` (never saved to settings).
+    #[serde(skip)]
+    pub snmp_v3: Option<snmp::Security>,
+    /// Read the gateway's (and `routers`') ARP table over SNMP so hosts on other subnets
+    /// get MAC addresses, and address conflicts show up.
+    pub router_arp: bool,
+    /// Extra routers/switches whose ARP tables to read.
+    pub routers: Vec<IpAddr>,
     /// UPnP/SSDP device descriptions (friendly name, maker, model).
     pub upnp: bool,
     /// List SMB shared folders on hosts with port 445/139 open.
@@ -84,6 +95,10 @@ impl Default for ScanOptions {
             mdns: true,
             snmp: true,
             snmp_community: "public".into(),
+            snmp_credential: None,
+            snmp_v3: None,
+            router_arp: true,
+            routers: Vec::new(),
             upnp: true,
             shares: true,
             hidden_shares: false,
@@ -245,6 +260,46 @@ impl Scanner {
                     }
                     sink(ScanEvent::Host(Box::new(h.clone())));
                 }
+            }
+        }
+
+        // ── Phase 1b': routers' ARP tables over SNMP ─────────────────────────
+        let needs_router = hosts.iter().any(|h| h.mac.is_none());
+        if !cancel.is_cancelled() && self.opts.router_arp && self.opts.snmp && needs_router {
+            let sec = self
+                .opts
+                .snmp_v3
+                .clone()
+                .unwrap_or_else(|| snmp::Security::V2c(self.opts.snmp_community.clone()));
+            let mut routers: Vec<IpAddr> = self.opts.routers.clone();
+            routers.extend(gateways.iter().copied());
+            routers.sort();
+            routers.dedup();
+            let tables = futures::future::join_all(
+                routers
+                    .iter()
+                    .map(|r| snmp::arp_table(*r, &sec, Duration::from_millis(1500))),
+            )
+            .await;
+            let mut table: HashMap<std::net::Ipv4Addr, Vec<Mac>> = HashMap::new();
+            for (ip, mac) in tables.into_iter().flatten().flatten() {
+                let e = table.entry(ip).or_default();
+                if !e.contains(&mac) {
+                    e.push(mac);
+                }
+            }
+            for h in hosts.iter_mut() {
+                let IpAddr::V4(v4) = h.ip else { continue };
+                let Some(macs) = table.get(&v4) else { continue };
+                for m in macs {
+                    h.note_mac_claim(*m);
+                }
+                if !h.alive {
+                    h.alive = true;
+                    h.found_by = Some(FoundBy::Router);
+                    h.last_seen = Some(Local::now());
+                }
+                sink(ScanEvent::Host(Box::new(h.clone())));
             }
         }
 
@@ -510,10 +565,18 @@ impl Scanner {
             mdns::lookup(ip, Duration::from_millis(1200)).await
         };
         let snmp_info = async {
-            if !o.snmp || o.snmp_community.is_empty() {
+            if !o.snmp {
                 return None;
             }
-            snmp::query(ip, &o.snmp_community, Duration::from_millis(1500)).await
+            match &o.snmp_v3 {
+                Some(sec) => snmp::system_info(ip, sec, Duration::from_millis(1500))
+                    .await
+                    .ok(),
+                None if !o.snmp_community.is_empty() => {
+                    snmp::query(ip, &o.snmp_community, Duration::from_millis(1500)).await
+                }
+                None => None,
+            }
         };
         let upnp_info = async {
             match ctx.ssdp.get(&ip) {
@@ -537,9 +600,11 @@ impl Scanner {
             h.workgroup = nb.workgroup;
             h.netbios_user = nb.user;
             h.shares_files = nb.file_server;
-            if h.mac.is_none() {
-                if let Some(m) = nb.mac {
-                    h.set_mac(m);
+            // Only trust NetBIOS's MAC to flag conflicts on our own subnet, where the
+            // ARP cache saw the real answering MAC; elsewhere it just fills the gap.
+            if let Some(m) = nb.mac {
+                if h.mac.is_none() || h.found_by != Some(FoundBy::Router) {
+                    h.note_mac_claim(m);
                 }
             }
         }
